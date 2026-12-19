@@ -26,6 +26,7 @@ export class Marshal {
       { output: seat.output, input: { submit: (order) => this.proposals.push(order) } },
       b,
       cadence,
+      'marshal',
     )
     this.regions = staticRegions(b.tiles, b.terrain, b.levels, b.diagonal)
   }
@@ -59,6 +60,21 @@ export class Marshal {
     const enemy = rows.filter(
       (r) => r.owner && !partners(teams, info.player, r.owner) && !tag(r.type, 'wall'),
     )
+    if (this.staff.campaign) {
+      const handled = this.focus(
+        my.filter(
+          (r) =>
+            units[r.type]!.weapons.length &&
+            !building(products[r.type]!) &&
+            !tag(r.type, 'miner') &&
+            !this.staff.campaign!.assigned.has(r.id),
+        ),
+        enemy,
+      )
+      for (const order of proposed)
+        if (!handled.has(Number(order.payload.entity))) this.seat.input.submit(order)
+      return
+    }
     const flying = (r: Row) => units[r.type]!.movement === 'air' && !r.combat?.parked
     if (enemy.some(flying)) this.airborneUntil = tick + 2400
     if (enemy.some((r) => tag(r.type, 'antiair'))) this.flakUntil = tick + 2400
@@ -302,20 +318,24 @@ export class Marshal {
         const dist = dx * dx + dy * dy
         if (dist > (range + 3) ** 2 || dist < (weapons[primary]!.minimum / CELL) ** 2) continue
         const target = units[victim.type]!
+        if (d.waterTarget === 'surface' && target.tags.includes('submerged') && !victim.combat?.surfaced)
+          continue
         if (!gun.verses[target.armor]) continue
         const value =
           (dist <= range ** 2 ? 0 : 80) +
           dist / 5 +
           (victim.hp * 10) / victim.maxHp +
-          (box.group === 'defense' && target.weapons.length
-            ? -8
-            : target.weapons.length
-              ? 0
-              : target.tags.includes('yard')
-                ? 12
-                : target.tags.includes('miner')
-                  ? 14
-                  : 35)
+          (target.tags.includes('artillery') && d.group === 'vehicle'
+            ? -20
+            : box.group === 'defense' && target.weapons.length
+              ? -8
+              : target.weapons.length
+                ? 0
+                : target.tags.includes('yard')
+                  ? 12
+                  : target.tags.includes('miner')
+                    ? 14
+                    : 35)
         if (value < score) {
           best = victim
           score = value
@@ -328,7 +348,17 @@ export class Marshal {
         this.seat.input.submit({ type: 'order:deploy', payload: { entity, deployed: inRange } })
         handled.add(entity)
       } else if (best) {
-        if (order.kind !== 'attack' || order.target !== best.id)
+        const tags = units[best.type]!.tags
+        if (
+          nearest <= 36 &&
+          r.hp > 250 &&
+          units[r.type]!.tags.includes('crusher') &&
+          products[best.type]!.group === 'infantry' &&
+          !tags.includes('uncrushable')
+        ) {
+          if (status?.mission?.kind !== 'escort' || status.mission.target !== best.id)
+            this.seat.input.submit({ type: 'order:follow', payload: { entity, target: best.id } })
+        } else if (order.kind !== 'attack' || order.target !== best.id)
           this.seat.input.submit({ type: 'order:attack', payload: { entity, target: best.id } })
         handled.add(entity)
       }

@@ -71,7 +71,10 @@ function nearbyTargets(b: Briefing, enemies: Row[], force: number) {
 // Its orders are proposals: only the final decision for each unit is sent.
 export class Vanguard {
   private readonly proposals: PlayerIntent[] = []
-  private readonly support: Bot
+  protected readonly support: Bot
+  protected get style(): 'vanguard' | 'adaptive' | 'marshal' {
+    return 'vanguard'
+  }
   protected readonly routes
   protected last = -1
   protected airAlert = -1
@@ -88,6 +91,7 @@ export class Vanguard {
       },
       b,
       cadence,
+      this.style,
     )
   }
   save(): Json {
@@ -111,6 +115,17 @@ export class Vanguard {
     const enemies = rows.filter(
       (r) => r.owner && !partners(teams, info.player, r.owner) && !units[r.type]!.tags.includes('wall'),
     )
+    if (this.support.campaign) {
+      const assigned = this.support.campaign.assigned
+      const managed = this.focus(
+        my.filter((r) => !assigned.has(r.id)),
+        enemies,
+      )
+      for (const order of this.proposals)
+        if (!managed.has(Number(order.payload.entity))) this.submit(order)
+      this.proposals.length = 0
+      return
+    }
     const has = (tag: string) => my.some((r) => products[r.type]!.provides.includes(tag))
     const tagged = (id: string, tag: string) => units[id]!.tags.includes(tag)
     const count = (tag: string) => my.filter((r) => tagged(r.type, tag)).length
@@ -291,6 +306,8 @@ export class Vanguard {
       )
       for (const item of near(r, reach)) {
         const { target, t, v, air } = item
+        if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !target.combat?.surfaced)
+          continue
         const dx = Math.max(0, target.x - r.x, r.x - item.right)
         const dy = Math.max(0, target.y - r.y, r.y - item.bottom)
         const squared = dx * dx + dy * dy
@@ -314,7 +331,14 @@ export class Vanguard {
         if (gi && air && distance > range && !weapons[u.weapons[0]!]?.air) continue
         const hit = (gun.damage * (gun.verses[v.armor] ?? 0) * meta.burst) / 100
         if (!hit || distance * CELL < meta.minimum || distance > Math.max(12, range)) continue
-        const priority = u.movement === 'air' ? item.raid : item.priority
+        const priority =
+          v.tags.includes('engineer') || v.tags.includes('spy')
+            ? 190
+            : v.tags.includes('artillery') && d.group === 'vehicle'
+              ? 155
+              : u.movement === 'air'
+                ? item.raid
+                : item.priority
         const value =
           priority +
           (distance <= range ? 75 : 0) -
@@ -342,7 +366,9 @@ export class Vanguard {
           products[best.type]!.group === 'infantry' &&
           !units[best.type]!.tags.includes('uncrushable') &&
           units[best.type]!.movement !== 'air' &&
-          (best.combat?.deployed || u.tags.includes('tank'))
+          !best.combat?.shield &&
+          (best.x - r.x) ** 2 + (best.y - r.y) ** 2 <=
+            (r.hp > 250 ? 6 : best.combat?.deployed ? 2 : 3) ** 2
         ) {
           if (mission?.kind !== 'escort' || mission.target !== best.id)
             send('order:follow', { target: best.id })

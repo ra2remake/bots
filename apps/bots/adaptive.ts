@@ -10,6 +10,9 @@ import { Vanguard } from './vanguard.js'
 const distance = (a: Row, b: Row) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
 const sectors = [1, 2, 3, 4, 5, 6].flatMap((n) => [...ring({ x: 0, y: 0 }, 1, 1, n)])
 export class Adaptive extends Vanguard {
+  protected override get style(): 'adaptive' {
+    return 'adaptive'
+  }
   private readonly tactics = new Maneuvers(this.b, this.routes)
   private readonly oilEconomy =
     !this.b.minerals.length && this.b.sites.some((s) => this.b.products[s.type]!.income)
@@ -60,6 +63,7 @@ export class Adaptive extends Vanguard {
   }
   protected override focus(my: Row[], enemies: Row[]) {
     this.tactics.observe(this.seat.output.query().rows, this.last)
+    if (this.support.campaign) return super.focus(my, enemies)
     const assigned = this.garrison(my)
     const managed = super.focus(
       my.filter((r) => !assigned.has(r.id)),
@@ -98,7 +102,7 @@ export class Adaptive extends Vanguard {
         !status?.cargo &&
         miner.hp * 3 > miner.maxHp &&
         rush
-          .filter((r) => distance(miner, r) < 11 * 11)
+          .filter((r) => distance(miner, r) < 7 * 7)
           .sort((a, c) => distance(a, miner) - distance(c, miner))[0]
       if (target && (rush.length >= 3 || chasing)) {
         managed.add(miner.id)

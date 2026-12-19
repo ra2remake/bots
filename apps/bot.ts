@@ -1,3 +1,6 @@
+import { Campaign } from './bots/campaign.js'
+import { front } from './bots/front.js'
+import type { Strategy } from './bots/roster.js'
 import {
   partners,
   regions,
@@ -6,6 +9,7 @@ import {
   building,
   ring,
 } from '@ra2remake/engine/modules/tactics/api.js'
+import type { BotSeat } from '@ra2remake/engine/apps/local-match.js'
 import type { Seat } from '@ra2remake/engine/packages/session/index.js'
 import { check, integer, record } from '@ra2remake/engine/packages/contracts/data.js'
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
@@ -17,10 +21,7 @@ export { briefing } from '@ra2remake/engine/apps/briefing.js'
 export type { Briefing } from '@ra2remake/engine/apps/briefing.js'
 
 export type Commander = Seat<Row, Info, Signal>
-export interface BotSeat {
-  input: Commander['input']
-  output: Pick<Commander['output'], 'query'>
-}
+export type { BotSeat } from '@ra2remake/engine/apps/local-match.js'
 const dist = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
 const middle = (r: Row, b: Briefing) => ({
   x: r.x + Math.floor(b.products[r.type]!.width / 2),
@@ -189,16 +190,28 @@ export class Bot {
     }
     return test(from, to)
   }
+  readonly campaign: Campaign | undefined
   constructor(
     private readonly seat: BotSeat,
     private readonly b: Briefing,
     readonly cadence = 15,
-  ) {}
+    private readonly style: Strategy = 'classic',
+  ) {
+    // Keep the generic controller for small scenarios without the skirmish roster.
+    if (
+      Object.entries(b.products).some(
+        ([id, d]) =>
+          ['allies', 'soviet', 'yuri'].includes(d.faction) && b.units[id]!.tags.includes('yard'),
+      )
+    )
+      this.campaign = new Campaign(b)
+  }
   // Only decisions and knowledge belonging to this seat survive a restore.
   // The public terrain cache and derived connectivity functions are rebuilt.
   save(): Json {
     const xy = (p: Point) => [p.x, p.y]
     return {
+      ...(this.campaign ? { campaign: this.campaign.save() } : {}),
       tried: [...this.tried],
       objectives: [...this.objectives].map(([id, p]) => [id, ...xy(p)]),
       expedition: [...this.expedition],
@@ -222,6 +235,7 @@ export class Bot {
   }
   restore(data: Json): void {
     check(record(data), 'INVALID_BOT_MEMORY')
+    if (data.campaign !== undefined) this.campaign?.restore(data.campaign)
     const list = (value: unknown): unknown[] => {
       check(Array.isArray(value), 'INVALID_BOT_LIST')
       return value
@@ -268,21 +282,62 @@ export class Bot {
       r === null ? undefined : { crew: integer(r.crew, 'crew', 1), group: integer(r.group, 'bridge') }
     this.zones.clear()
   }
-  private site(rows: readonly Row[], player: number, type: string, home: Point, target: Point) {
+  private site(
+    rows: readonly Row[],
+    player: number,
+    type: string,
+    home: Point,
+    target: Point,
+    fields: readonly Point[],
+  ) {
     const b = this.b,
       d = b.products[type]!,
       anchors = rows.filter((row) => row.own && b.products[row.type]!.anchor)
-    const busy = occupied(b, rows, b.minerals, this.gaps)
+    const busy = occupied(b, rows, [...b.minerals, ...fields], this.gaps)
     const deposits = d.provides.includes('proc')
       ? b.minerals.filter((p) =>
           this.connected(b.units[d.bonus]?.movement ?? b.units[d.deploy]?.movement ?? 'track', home, p),
         )
       : []
-    const aim = deposits.length
-      ? deposits.reduce((a, p) => (dist(p, home) < dist(a, home) ? p : a), deposits[0]!)
-      : d.group === 'defense'
-        ? target
-        : home
+    let aim: Point = home
+    if (deposits.length)
+      aim = deposits.reduce((a, p) => (dist(p, home) < dist(a, home) ? p : a), deposits[0]!)
+    else if (d.group === 'defense' && !this.campaign) aim = target
+    else if (d.group === 'defense' && !b.units[type]!.tags.includes('superweapon')) {
+      const incoming =
+        rows
+          .filter(
+            (r) =>
+              r.owner &&
+              !partners(b.teams, r.owner, player) &&
+              dist(r, home) < 34 ** 2 &&
+              b.units[r.type]!.weapons.length &&
+              !b.units[r.type]!.tags.includes('scout'),
+          )
+          .sort((a, c) => dist(home, a) - dist(home, c))[0] ?? target
+      // Protect the exposed edge of the first mine before stacking more
+      // turrets along the direct route to the enemy yard.
+      const ground = !b.units[type]!.tags.includes('antiair')
+      const guards = rows.filter(
+        (a) => a.own && b.units[a.type]!.tags.some((tag) => tag === 'guard' || tag === 'open'),
+      )
+      const mine =
+        ground &&
+        incoming !== target &&
+        anchors.find(
+          (a) =>
+            b.units[a.type]!.tags.includes('refinery') &&
+            dist(incoming, a) < 15 ** 2 &&
+            !guards.some((g) => dist(g, middle(a, b)) < 5 ** 2),
+        )
+      const base = mine ? middle(mine, b) : home
+      const length = Math.max(1, Math.sqrt(dist(incoming, base)))
+      const radius = mine ? 4 : Math.min(7, Math.max(3, length - 7))
+      aim = {
+        x: base.x + (radius * (incoming.x - base.x)) / length,
+        y: base.y + (radius * (incoming.y - base.y)) / length,
+      }
+    }
     const spots = new Map<number, Point>()
     for (const r of anchors) {
       const box = b.products[r.type]!
@@ -400,6 +455,12 @@ export class Bot {
       }
     }
     const target =
+      (this.campaign &&
+        groundTargets
+          .filter(
+            (r) => building(products[r.type]!) && !role(r.type, 'insignificant') && !role(r.type, 'wall'),
+          )
+          .sort((x, y) => dist(home, x) - dist(home, y))[0]) ??
       [...this.objectives.values()].sort((a, p) => dist(home, a) - dist(home, p))[0] ??
       this.reconnaissance ??
       start ??
@@ -423,7 +484,7 @@ export class Bot {
     for (const lane of ['structure', 'defense'] as const) {
       const head = job(lane)
       if (!head || head.work < products[head.type]!.time * 1000) continue
-      const at = this.site(rows, player, head.type, home, target)
+      const at = this.site(rows, player, head.type, home, target, h.fields)
       if (at) send('build:place', { type: head.type, ...at })
       else {
         send('build:cancel', { lane })
@@ -434,8 +495,11 @@ export class Bot {
     const miners = my.filter((r) => role(r.type, 'miner') && !role(r.type, 'worker'))
     const extractor = provide('proc')
     const fieldBase = count('refinery') > 0 || miners.some((r) => role(r.type, 'slave-mine'))
+    const rollout = !!this.campaign && my.some((r) => products[r.type]!.bonus && r.combat?.construction)
     const missingEconomy =
-      (!fieldBase || (!miners.length && !has('factory') && !count('slave-mine'))) && !!extractor
+      !rollout &&
+      (!fieldBase || (!miners.length && !has('factory') && !count('slave-mine'))) &&
+      !!extractor
     const ground = Object.keys(products).find(
       (id) => role(id, 'tank') && products[id]!.faction === h.faction,
     )
@@ -445,10 +509,14 @@ export class Bot {
     )
     const replacement = missingEconomy
       ? extractor
-      : !miners.length && !count('slave-mine')
+      : !rollout && !miners.length && !count('slave-mine')
         ? select('vehicle', (id) => role(id, 'miner'))
         : undefined
-    const rescue = !oilMode && !h.fundsPerPeriod && replacement && h.built >= 3 ? replacement : undefined
+    // built also counts infantry. A finished dog does not turn a funded first
+    // refinery into an emergency and must not freeze the infantry lane.
+    const opening = this.campaign && !h.harvested && !has('factory') && h.credits >= 3000
+    const rescue =
+      !opening && !oilMode && !h.fundsPerPeriod && replacement && h.built >= 3 ? replacement : undefined
     this.savings = rescue ? this.savings + this.cadence : 0
     if (rescue) {
       const lane = products[rescue]!.group as Lane
@@ -489,32 +557,34 @@ export class Bot {
       }
       if (!job(lane)) send('build:queue', { type: rescue })
     }
-    let next: string | undefined
-    if (!has('power') || h.low || (h.supply - h.demand < 45 && has('factory'))) next = provide('power')
-    else if (missingEconomy) next = extractor
-    else if (!has('barracks')) next = provide('barracks')
-    else if (!has('factory')) next = provide('factory')
-    else if (!has('radar') && h.credits > (island ? 800 : 1500)) next = provide('radar')
-    else if (!has('tech') && has('radar') && h.credits > (island ? 1100 : 2200)) next = provide('tech')
-    else if (
-      h.credits > 6500 &&
-      my.filter((r) => products[r.type]!.producers.includes('vehicle')).length < 2
-    )
-      next = provide('factory')
-    else if (
-      h.credits > 3500 &&
-      !my.some((r) => products[r.type]!.producers.includes('naval')) &&
-      b.tiles.some((t) => t.includes('w')) &&
-      my.some(
-        (r) =>
-          products[r.type]!.anchor &&
-          Array.from(ring(r, products[r.type]!.width, products[r.type]!.height, 4)).some(
-            (p) => b.tiles[p.y]?.[p.x] === 'w',
-          ),
+    if (!this.campaign && !rescue) {
+      let next: string | undefined
+      if (!has('power') || h.low || (h.supply - h.demand < 45 && has('factory'))) next = provide('power')
+      else if (missingEconomy) next = extractor
+      else if (!has('barracks')) next = provide('barracks')
+      else if (!has('factory')) next = provide('factory')
+      else if (!has('radar') && h.credits > (island ? 800 : 1500)) next = provide('radar')
+      else if (!has('tech') && has('radar') && h.credits > (island ? 1100 : 2200)) next = provide('tech')
+      else if (
+        h.credits > 6500 &&
+        my.filter((r) => products[r.type]!.producers.includes('vehicle')).length < 2
       )
-    )
-      next = select('structure', (id) => products[id]!.producers.includes('naval'))
-    if (!rescue) queue('structure', next)
+        next = provide('factory')
+      else if (
+        h.credits > 3500 &&
+        !my.some((r) => products[r.type]!.producers.includes('naval')) &&
+        b.tiles.some((t) => t.includes('w')) &&
+        my.some(
+          (r) =>
+            products[r.type]!.anchor &&
+            Array.from(ring(r, products[r.type]!.width, products[r.type]!.height, 4)).some(
+              (p) => b.tiles[p.y]?.[p.x] === 'w',
+            ),
+        )
+      )
+        next = select('structure', (id) => products[id]!.producers.includes('naval'))
+      queue('structure', next)
+    }
     const threats = enemy.filter((t) => dist(t, home) < 225)
     const engineer = my.find((r) => role(r.type, 'engineer'))
     const crew = select('infantry', (id) => role(id, 'engineer'))
@@ -545,7 +615,7 @@ export class Bot {
         }
       }
     }
-    for (const site of bridgeGroup === undefined ? sites : []) {
+    for (const site of !this.campaign && bridgeGroup === undefined ? sites : []) {
       const actual = rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
       if (actual?.owner === player || (!actual && mask.has(key(site)))) {
         this.visited.add(key(site))
@@ -569,6 +639,28 @@ export class Bot {
         if (bridgeGroup !== undefined) this.repair = { crew: engineer.id, group: bridgeGroup }
       } else if (engineer.own?.order.kind === 'idle')
         send('order:move', { entity: engineer.id, x: destination.x, y: destination.y })
+    }
+    if (this.campaign) {
+      const field = front(
+        b,
+        this.style,
+        tick,
+        info,
+        rows,
+        home,
+        destinations,
+        target,
+        (mode, from, to) => this.connected(mode, from, to),
+        send,
+      )
+      this.campaign.step(
+        field,
+        oilMode,
+        !!rescue,
+        bridgeGroup !== undefined ? engineer : undefined,
+        bridgeGroup !== undefined && !engineer,
+      )
+      return
     }
     const military = my.filter(
       (r) =>

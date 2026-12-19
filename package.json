@@ -6,6 +6,36 @@
   "exports": {
     "./*": "./dist/*"
   },
+  "ra2remake": {
+    "mod": {
+      "id": "lab:bots",
+      "version": "1.0.0",
+      "viewOnly": true
+    },
+    "bots": [
+      {
+        "id": "adaptive",
+        "label": "强力",
+        "hint": "自动选择战术",
+        "preferred": true
+      },
+      {
+        "id": "vanguard",
+        "label": "突击",
+        "hint": "快攻集火"
+      },
+      {
+        "id": "marshal",
+        "label": "发展",
+        "hint": "扩张推进"
+      },
+      {
+        "id": "classic",
+        "label": "经典",
+        "hint": "常规推进"
+      }
+    ]
+  },
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",

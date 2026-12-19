@@ -1,4 +1,3 @@
-import { Showcase } from './showcase.js'
 import { check } from '@ra2remake/engine/packages/contracts/data.js'
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { Bot } from '../bot.js'
@@ -8,7 +7,6 @@ import { Adaptive } from './adaptive.js'
 import { Marshal } from './marshal.js'
 
 const strategies = {
-  showcase: Showcase,
   classic: Bot,
   vanguard: Vanguard,
   marshal: Marshal,
