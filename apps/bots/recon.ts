@@ -1,7 +1,7 @@
-import { partners, ring } from '@ra2remake/engine/modules/tactics/api.js'
+import { footprint, neighbors, partners, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { distance, type Front } from './front.js'
+import { distance, type Front, type TryEntry } from './front.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point }
 type Assignment = { site: number; until: number }
@@ -27,7 +27,7 @@ function survey(f: Front) {
         ? 25
         : d.power > 0
           ? 20
-          : d.provides.includes('workshop')
+          : d.provides.includes('workshop') || tag(p.type, 'depot')
             ? 18
             : tag(p.type, 'tech-site')
               ? 14
@@ -36,6 +36,77 @@ function survey(f: Front) {
     sites.push({ ...p, key: p.y * b.width + p.x, score: ours + risk - value, approach })
   }
   return sites.sort((a, b) => a.score - b.score)
+}
+
+// Flood outwards from the engineer's entry cells. A single open gate
+// is enough. Only shoot an observed obstruction on a sealed perimeter.
+function breach(f: Front, site: Site, reserve: boolean) {
+  const { b, products, tag } = f
+  const d = products[site.type]!
+  const solid = f.foundations()
+  const cells = [...ring(site, d.width, d.height)]
+  const seen = new Set<number>()
+  const edge = new Map<number, Point>()
+  for (const at of cells) {
+    const k = at.y * b.width + at.x
+    if (seen.has(k) || !b.tiles[at.y]?.[at.x]) continue
+    seen.add(k)
+    if (!f.connected('foot', f.home, at)) continue
+    if (solid.has(k)) {
+      edge.set(k, at)
+      continue
+    }
+    if (
+      at.x <= site.x - 6 ||
+      at.y <= site.y - 6 ||
+      at.x >= site.x + d.width + 5 ||
+      at.y >= site.y + d.height + 5
+    )
+      return false
+    for (const [dx, dy] of neighbors) cells.push({ x: at.x + dx, y: at.y + dy })
+  }
+  const obstacles: { point: Point; unit?: Row }[] = []
+  for (const r of f.rows) {
+    if (r.owner || r.combat?.shield || tag(r.type, 'invulnerable')) continue
+    const box = products[r.type]!
+    if (
+      !tag(r.type, 'wall') &&
+      (box.group !== 'civilian' || box.capturable || tag(r.type, 'tech-site') || tag(r.type, 'repairhut'))
+    )
+      continue
+    for (const p of footprint(r, box))
+      if (edge.has(p.y * b.width + p.x)) {
+        obstacles.push({ point: p, unit: r })
+        break
+      }
+  }
+  for (const [k, p] of edge) if (f.visible(p) && b.obstacles.includes(k)) obstacles.push({ point: p })
+  if (!obstacles.length) return false
+  if (f.threats.length) return true
+  const target = obstacles.sort((a, b) => distance(a.point, f.home) - distance(b.point, f.home))[0]!
+  const pierces = (type: string) =>
+    tag(type, 'tank') && f.units[type]!.weapons.some((id) => b.weapons[id]?.breach)
+  const tanks = f.armor
+    .filter(
+      (r) =>
+        pierces(r.type) &&
+        !f.assigned.has(r.id) &&
+        r.hp * 2 >= r.maxHp &&
+        f.connected(f.units[r.type]!.movement, r, target.point),
+    )
+    .sort((a, b) => distance(a, target.point) - distance(b, target.point))
+  if (!reserve && !tanks.length && !f.my.some((r) => pierces(r.type)) && f.h.credits >= 1200)
+    f.plan(f.choices.find(pierces))
+  for (const tank of tanks.slice(0, 2)) {
+    const o = tank.own!.order
+    f.assigned.add(tank.id)
+    if (target.unit) {
+      if (o.kind !== 'attack' || o.target !== target.unit.id)
+        f.issue(tank, 'order:attack', { target: target.unit.id })
+    } else if (o.kind !== 'bombard' || distance(o.destination, target.point) > 0)
+      f.issue(tank, 'order:bombard', { ...target.point, obstacle: true })
+  }
+  return true
 }
 
 export class Recon {
@@ -88,7 +159,7 @@ export class Recon {
     this.nextGuard = integer(data.nextGuard, 'nextGuard')
   }
 
-  step(f: Front, oil: boolean, repair: boolean, reserve: boolean) {
+  step(f: Front, oil: boolean, repair: boolean, reserve: boolean, tryEntry: TryEntry) {
     const {
       tick,
       b,
@@ -135,6 +206,20 @@ export class Recon {
       if (site.score > (oil ? 85 : tick < 9000 ? 25 : 55)) continue
       const danger = enemies.some((r) => f.armed(r) && distance(site, r) < 11 ** 2 && r !== target)
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
+      if (target && !target.owner && breach(f, site, reserve)) {
+        for (const [id, a] of this.tasks)
+          if (a.site === site.key) {
+            this.tasks.delete(id)
+            const crew = my.find((r) => r.id === id)
+            if (
+              crew &&
+              ready(crew) &&
+              (crew.own?.order.kind === 'move' || crew.own?.status?.mission?.kind === 'enter')
+            )
+              issue(crew, 'order:stop')
+          }
+        continue
+      }
       available.push(site)
     }
     const engineers = my.filter((r) => tag(r.type, 'engineer'))
@@ -166,10 +251,14 @@ export class Recon {
       used.add(site.key)
       f.assigned.add(r.id)
       const target = contacts.get(site.key)
-      if (target) {
-        if (mission?.kind !== 'enter' || mission.target !== target.id)
-          issue(r, 'order:enter', { target: target.id })
-      } else move(r, site.approach)
+      if (target && mission?.kind === 'enter' && mission.target === target.id) continue
+      if (f.idle(r) && !tryEntry(r, site.key)) {
+        this.tasks.delete(r.id)
+        this.avoid.set(site.key, tick + 2400)
+        continue
+      }
+      if (target) issue(r, 'order:enter', { target: target.id })
+      else move(r, site.approach)
     }
     const want = available.find((s) => !used.has(s.key))
     // A second expedition can wait until the first defensive screen is up.

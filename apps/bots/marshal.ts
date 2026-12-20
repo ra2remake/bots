@@ -300,7 +300,10 @@ export class Marshal {
       const primary = units[r.type]!.weapons[0]!
       const gun = guns[primary]
       if (!gun || gun.mode === 'control' || !weapons[primary]?.ground) continue
-      const deploy = !r.combat?.controlled && units[r.type]!.tags.includes('basic') && guns[d.alternate]
+      const deploy =
+        !r.combat?.controlled &&
+        (units[r.type]!.tags.includes('basic') || units[r.type]!.tags.includes('sentry')) &&
+        guns[d.alternate]
       const range = (deploy || gun).range / CELL
       let best: Row | undefined,
         score = Infinity,
@@ -309,6 +312,7 @@ export class Marshal {
         if (
           victim.combat?.shield ||
           victim.combat?.lifted ||
+          victim.combat?.landing ||
           (units[victim.type]!.movement === 'air' && !victim.combat?.parked)
         )
           continue
@@ -344,8 +348,9 @@ export class Marshal {
       }
       const entity = r.id
       const inRange = nearest <= range ** 2
-      if (deploy && !!r.combat?.deployed !== inRange) {
-        this.seat.input.submit({ type: 'order:deploy', payload: { entity, deployed: inRange } })
+      if (deploy && r.combat?.deployed && !inRange) continue
+      if (deploy && !r.combat?.deployed && inRange) {
+        this.seat.input.submit({ type: 'order:deploy', payload: { entity, deployed: true } })
         handled.add(entity)
       } else if (best) {
         const tags = units[best.type]!.tags

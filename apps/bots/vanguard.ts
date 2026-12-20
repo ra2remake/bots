@@ -16,7 +16,10 @@ function nearbyTargets(b: Briefing, enemies: Row[], force: number) {
     .map((target) => {
       const t = b.products[target.type]!,
         v = b.units[target.type]!
-      const air = target.combat?.lifted || (v.movement === 'air' && !target.combat?.parked)
+      const air =
+        !!target.combat?.landing ||
+        target.combat?.lifted ||
+        (v.movement === 'air' && !target.combat?.parked)
       const armed = v.weapons.length && !target.combat?.disabled && !v.tags.includes('miner')
       const priority = armed
         ? 100
@@ -355,9 +358,11 @@ export class Vanguard {
       }
       const send = (type: string, payload: PlayerIntent['payload']) =>
         this.submit({ type, payload: { entity: r.id, ...payload } })
-      if (gi && !!deployed !== inRange) {
+      // Losing a target is not a move order. Hold until reassigned.
+      if (gi && deployed && !inRange) continue
+      if (gi && !deployed && inRange) {
         managed.add(r.id)
-        send('order:deploy', { deployed: inRange })
+        send('order:deploy', { deployed: true })
       } else if (best) {
         managed.add(r.id)
         // An armoured vehicle can drive through exposed infantry.
@@ -366,6 +371,7 @@ export class Vanguard {
           products[best.type]!.group === 'infantry' &&
           !units[best.type]!.tags.includes('uncrushable') &&
           units[best.type]!.movement !== 'air' &&
+          !best.combat?.landing &&
           !best.combat?.shield &&
           (best.x - r.x) ** 2 + (best.y - r.y) ** 2 <=
             (r.hp > 250 ? 6 : best.combat?.deployed ? 2 : 3) ** 2

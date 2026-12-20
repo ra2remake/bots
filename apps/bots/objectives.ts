@@ -50,13 +50,17 @@ export function protectMines(f: Front) {
       )
       .sort((a, b) => distance(a, mine) - distance(b, mine))
     for (const r of escort.slice(0, slave && attackers.length ? 2 : 1)) {
-      const victim = attackers.find((e) => canFire(f, r, e))
+      // An isolated defensive escort must not chase a miner into a turret.
+      const victim = attackers.find(
+        (e) =>
+          (slave || (!building(f.products[e.type]!) && distance(r, e) < 10 ** 2)) && canFire(f, r, e),
+      )
       const order = r.own!.order
       if (victim) {
         assigned.add(r.id)
         if (order.kind !== 'attack' || order.target !== victim.id)
           f.issue(r, 'order:attack', { target: victim.id })
-      } else if (distance(r, mine) > 6 ** 2) f.move(r, mine, true)
+      } else if (slave && distance(r, mine) > 6 ** 2) f.move(r, mine, true)
       else if (!attackers.length) assigned.add(r.id)
     }
   }
@@ -84,7 +88,12 @@ export function harass(f: Front, wave: Set<number>) {
     )
     .sort((a, b) => distance(a, prey) - distance(b, prey))
   for (const r of squad.slice(0, 2)) {
-    if (r.own!.order.kind === 'attack') continue
+    const order = r.own!.order
+    if (order.kind === 'attack') {
+      // The reserve must not recall this raider between two decisions.
+      if (order.target === prey.id) assigned.add(r.id)
+      continue
+    }
     if (f.idle(r) && canFire(f, r, prey)) f.issue(r, 'order:attack', { target: prey.id })
   }
 }

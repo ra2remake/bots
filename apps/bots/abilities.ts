@@ -1,5 +1,5 @@
 import { occupied } from '@ra2remake/engine/apps/briefing.js'
-import { building, ring } from '@ra2remake/engine/modules/tactics/api.js'
+import { CELL, building, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
@@ -18,18 +18,32 @@ function priority(f: Front, r: Row) {
   return 0
 }
 
+// Keep defensive shielding and tactical drops independent of strike doctrine.
+function strikePriority(f: Front, r: Row) {
+  const d = f.products[r.type]!
+  if (d.provides.includes('factory') || d.provides.includes('tech')) return 3
+  if (f.tag(r.type, 'yard') || d.power > 0) return 2
+  return 1
+}
+
 // Iron Curtain and Chronosphere both hit a square, including allies.
 // Never sacrifice friendly infantry, miners or an MCV for a cast.
 function formation(f: Front, range: number, teleport: boolean) {
   const candidates = f.armor.filter(
     (r) =>
       !r.combat?.shield &&
+      !r.combat?.phasing &&
+      !r.own?.controllers &&
+      (!teleport || (f.idle(r) && !r.combat?.moving)) &&
       !f.assigned.has(r.id) &&
       !f.tag(r.type, 'suicide') &&
       (!f.tag(r.type, 'transport') || (f.tag(r.type, 'open') && !!r.combat?.passengers)),
   )
   const mobile = f.rows.filter(
-    (p) => !building(f.products[p.type]!) && f.units[p.type]!.movement !== 'air',
+    (p) =>
+      !building(f.products[p.type]!) &&
+      !p.combat?.missile &&
+      (!teleport || (f.units[p.type]!.movement !== 'air' && !p.combat?.lifted)),
   )
   let best: { origin: Point; group: Row[] } | undefined,
     score = 0
@@ -56,6 +70,7 @@ function landing(f: Front, target: Row, origin: Point, group: Row[]) {
   let best: Point | undefined,
     risk = Infinity
   for (const p of ring(target, d.width, d.height, 4)) {
+    if (distance(origin, p) < 8 ** 2 || !f.b.tiles[p.y]?.[p.x]) continue
     const cells = group.map((r) => ({ x: p.x + r.x - origin.x, y: p.y + r.y - origin.y }))
     if (
       !cells.every((q, i) => {
@@ -87,11 +102,21 @@ export function abilities(f: Front) {
     return d.special && ready(r) && (!h.low || !d.powered) && r.own!.status?.charge === d.charge
   })
   if (!charged.length) return
+  const deployed: number[] = []
+  const used = new Set<string>()
+  const allies = f.rows.filter((u) => u.owner && !enemies.includes(u) && !f.tag(u.type, 'wall'))
+  const publicThreat = h.incoming?.find((s) => s.at >= f.tick && s.at - f.tick <= 60)
+  const hostiles = enemies.filter((u) => !u.combat?.missile && !u.combat?.shield && !u.combat?.phasing)
   const assets = enemies
     .filter((r) => priority(f, r) && !r.combat?.shield)
     .sort((a, b) => priority(f, b) - priority(f, a) || a.hp - b.hp)
   for (const r of charged) {
     const { special, range } = products[r.type]!
+    if (used.has(special)) continue
+    const cast = (at: Point) => {
+      issue(r, 'order:special', { x: at.x, y: at.y })
+      used.add(special)
+    }
     if (special === 'shield' || special === 'teleport') {
       const teleport = special === 'teleport'
       if (teleport && (!assets.length || f.threats.length)) continue
@@ -99,7 +124,7 @@ export function abilities(f: Front) {
       if (!group) continue
       const { origin } = group
       if (!teleport) {
-        issue(r, 'order:special', { x: origin.x, y: origin.y })
+        cast(origin)
         continue
       }
       if (group.group.length < 2 && !group.group.some((unit) => unit.combat?.passengers)) {
@@ -109,6 +134,8 @@ export function abilities(f: Front) {
             (u) =>
               u !== lead &&
               !f.assigned.has(u.id) &&
+              f.idle(u) &&
+              !u.combat?.moving &&
               !f.tag(u.type, 'transport') &&
               f.connected(f.units[u.type]!.movement, u, lead) &&
               distance(u, lead) < 18 ** 2,
@@ -131,28 +158,89 @@ export function abilities(f: Front) {
       for (const target of assets) {
         const at = landing(f, target, origin, group.group)
         if (!at) continue
-        issue(r, 'order:special', { fromX: origin.x, fromY: origin.y, x: at.x, y: at.y })
-        for (const u of group.group) f.assigned.add(u.id)
+        issue(r, 'order:special', {
+          fromX: origin.x,
+          fromY: origin.y,
+          x: at.x,
+          y: at.y,
+          anchor: group.group[0]!.id,
+        })
+        used.add(special)
+        for (const u of group.group) {
+          f.assigned.add(u.id)
+          deployed.push(u.id)
+        }
         break
       }
       continue
     }
-    if (special === 'scan' && h.satellite) continue
-    if (!['strike', 'storm', 'control', 'scan', 'airdrop'].includes(special)) continue
-    const target = assets[0]
-    const at = target ? center(target) : objective
-    if (special === 'strike' || special === 'storm' || special === 'control') {
-      if (
-        f.rows.some(
+    if (special === 'force') {
+      if (!publicThreat) continue
+      const threatened = my
+        .filter(
           (u) =>
-            u.owner &&
-            !enemies.includes(u) &&
             building(products[u.type]!) &&
-            distance(u, at) <= range ** 2,
+            !u.combat?.shield &&
+            distance(center(u), publicThreat) <= publicThreat.range ** 2,
         )
-      )
-        continue
+        .sort((a, b) => priority(f, b) - priority(f, a))
+      if (threatened[0]) cast(center(threatened[0]))
+      continue
     }
-    issue(r, 'order:special', { x: at.x, y: at.y })
+    if (special === 'scan') {
+      if (!h.satellite && !f.visible(objective)) cast(objective)
+      continue
+    }
+    if (special === 'airdrop') {
+      const zone = assets[0] ? center(assets[0]) : objective
+      const at = [...ring(zone, 1, 1, 3)].find((p) => {
+        const tile = f.b.tiles[p.y]?.[p.x]
+        return tile && f.b.terrain[tile]?.foot && !f.blocked().has(p.y * f.b.width + p.x)
+      })
+      if (at) cast(at)
+      continue
+    }
+    if (special === 'mutate') {
+      const infantry = hostiles.filter(
+        (e) => products[e.type]!.group === 'infantry' && f.units[e.type]!.movement !== 'air',
+      )
+      const at = infantry.find(
+        (e) =>
+          infantry.filter((p) => distance(p, e) <= range ** 2).length >= 2 &&
+          !allies.some((a) => products[a.type]!.group === 'infantry' && distance(a, e) <= range ** 2),
+      )
+      if (at) cast(at)
+      continue
+    }
+    if (special !== 'strike' && special !== 'storm' && special !== 'control') continue
+    const control = special === 'control'
+    const victims = hostiles.filter(
+      (e) => !building(products[e.type]!) && f.armed(e) && (!control || !f.units[e.type]!.immune),
+    )
+    const clusters = victims.filter(
+      (e) => victims.filter((p) => inside(e, p, range)).length >= (control ? 2 : 4),
+    )
+    const ranked = assets.slice().sort((a, b) => strikePriority(f, b) - strikePriority(f, a))
+    const prioritySites = ranked.filter((t) => strikePriority(f, t) > 1).map(center)
+    const secondary = ranked.filter((t) => strikePriority(f, t) === 1).map(center)
+    const choices = [
+      ...prioritySites,
+      ...(control ? [...clusters, ...secondary] : [...secondary, ...clusters]),
+    ]
+    // The Dominator's conversion area is much smaller than the blast.
+    const payload = products[r.type]!.payload
+    const blast = payload ? (f.b.guns[payload]?.radius ?? 0) / CELL : 0
+    const avoid = Math.max(range, blast)
+    const at = choices.find(
+      (p) =>
+        !allies.some((a) => {
+          const d = products[a.type]!
+          const x = Math.max(0, a.x - p.x, p.x - a.x - d.width + 1)
+          const y = Math.max(0, a.y - p.y, p.y - a.y - d.height + 1)
+          return x * x + y * y <= avoid ** 2
+        }),
+    )
+    if (at) cast(at)
   }
+  return deployed
 }

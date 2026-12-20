@@ -111,13 +111,21 @@ export class RaidPlanner {
       flank: r.flank ? { x: x(r.flank.x), y: y(r.flank.y) } : null,
     }
   }
-  step(f: Front): Requests {
+  step(f: Front, holdVehicles: boolean): Requests {
     const { tick, h, my, tag, find, threats, choices, ready, enemies, products, units, issue, move } = f
     // Boarding can finish after a retreat or a change of target. An IFV
     // carrying an engineer has a repair arm instead of its missile launcher.
     for (const r of my) {
       const passenger = r.own?.status?.firstPassenger
-      if (!passenger || !tag(passenger, 'engineer') || r.id === this.raid?.carrier || !ready(r)) continue
+      if (
+        f.assigned.has(r.id) ||
+        !passenger ||
+        !tag(passenger, 'engineer') ||
+        tag(r.type, 'ifv') ||
+        r.id === this.raid?.carrier ||
+        !ready(r)
+      )
+        continue
       issue(r, 'order:unload')
     }
     const vehicle = choices.find(
@@ -131,6 +139,7 @@ export class RaidPlanner {
       engineer = find('infantry', 'engineer')
     const loaded = (r: Row) => r.own?.status?.firstPassenger
     const ownTruck = (r: Row) =>
+      !f.assigned.has(r.id) &&
       tag(r.type, 'transport') &&
       !tag(r.type, 'open') &&
       products[r.type]!.group === 'vehicle' &&
@@ -147,7 +156,7 @@ export class RaidPlanner {
       )
         return {}
       const steal = spy && selectTarget(f, true)
-      const target = steal || (engineer && vehicle && selectTarget(f, false))
+      const target = steal || (!holdVehicles && engineer && vehicle && selectTarget(f, false))
       if (!target) return {}
       this.raid = {
         target: target.id,
@@ -215,16 +224,35 @@ export class RaidPlanner {
       return {}
     }
     if (!car) {
-      car = my.find((r) => ownTruck(r) && !r.combat?.passengers && f.near(r))
-      if (!car) return vehicle ? { vehicle } : stop()
+      car = my.find(
+        (r) =>
+          ownTruck(r) &&
+          !r.combat?.passengers &&
+          !f.assigned.has(r.id) &&
+          f.near(r) &&
+          !my.some((u) => {
+            const m = u.own!.status?.mission
+            return m?.kind === 'enter' && m.target === r.id
+          }),
+      )
+      if (!car) {
+        if (my.some((r) => r.type === vehicle && r.own!.status?.mission?.kind === 'exit')) return {}
+        return vehicle ? { vehicle } : stop()
+      }
       a.carrier = car.id
     }
     f.assigned.add(car.id)
     const passenger = loaded(car)
     if (!passenger) {
       if (a.loaded || !engineer) return stop()
-      if (car.own!.order.kind !== 'idle') issue(car, 'order:stop')
-      if (!agent) return { infantry: engineer }
+      const order = car.own!.order
+      // Let the factory clear its exit while the engineer is on the way.
+      if (order.kind !== 'idle' && (order.kind !== 'move' || distance(car, order.destination) > 3 ** 2))
+        issue(car, 'order:stop')
+      if (!agent)
+        return my.some((r) => r.type === engineer && r.own!.status?.mission?.kind === 'exit')
+          ? {}
+          : { infantry: engineer }
       f.assigned.add(agent.id)
       const m = agent.own!.status?.mission
       if (m?.kind !== 'enter' || m.target !== car.id) issue(agent, 'order:enter', { target: car.id })

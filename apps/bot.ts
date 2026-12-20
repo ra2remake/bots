@@ -15,7 +15,9 @@ import { check, integer, record } from '@ra2remake/engine/packages/contracts/dat
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import type { Info, Row, Signal, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
-import { canPlace, occupied } from '@ra2remake/engine/apps/briefing.js'
+import { site } from './bots/construction.js'
+import { emergencySale, oilRecovery } from './bots/economy.js'
+import { occupied } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '@ra2remake/engine/apps/briefing.js'
 export { briefing } from '@ra2remake/engine/apps/briefing.js'
 export type { Briefing } from '@ra2remake/engine/apps/briefing.js'
@@ -282,88 +284,6 @@ export class Bot {
       r === null ? undefined : { crew: integer(r.crew, 'crew', 1), group: integer(r.group, 'bridge') }
     this.zones.clear()
   }
-  private site(
-    rows: readonly Row[],
-    player: number,
-    type: string,
-    home: Point,
-    target: Point,
-    fields: readonly Point[],
-  ) {
-    const b = this.b,
-      d = b.products[type]!,
-      anchors = rows.filter((row) => row.own && b.products[row.type]!.anchor)
-    const busy = occupied(b, rows, [...b.minerals, ...fields], this.gaps)
-    const deposits = d.provides.includes('proc')
-      ? b.minerals.filter((p) =>
-          this.connected(b.units[d.bonus]?.movement ?? b.units[d.deploy]?.movement ?? 'track', home, p),
-        )
-      : []
-    let aim: Point = home
-    if (deposits.length)
-      aim = deposits.reduce((a, p) => (dist(p, home) < dist(a, home) ? p : a), deposits[0]!)
-    else if (d.group === 'defense' && !this.campaign) aim = target
-    else if (d.group === 'defense' && !b.units[type]!.tags.includes('superweapon')) {
-      const incoming =
-        rows
-          .filter(
-            (r) =>
-              r.owner &&
-              !partners(b.teams, r.owner, player) &&
-              dist(r, home) < 34 ** 2 &&
-              b.units[r.type]!.weapons.length &&
-              !b.units[r.type]!.tags.includes('scout'),
-          )
-          .sort((a, c) => dist(home, a) - dist(home, c))[0] ?? target
-      // Protect the exposed edge of the first mine before stacking more
-      // turrets along the direct route to the enemy yard.
-      const ground = !b.units[type]!.tags.includes('antiair')
-      const guards = rows.filter(
-        (a) => a.own && b.units[a.type]!.tags.some((tag) => tag === 'guard' || tag === 'open'),
-      )
-      const mine =
-        ground &&
-        incoming !== target &&
-        anchors.find(
-          (a) =>
-            b.units[a.type]!.tags.includes('refinery') &&
-            dist(incoming, a) < 15 ** 2 &&
-            !guards.some((g) => dist(g, middle(a, b)) < 5 ** 2),
-        )
-      const base = mine ? middle(mine, b) : home
-      const length = Math.max(1, Math.sqrt(dist(incoming, base)))
-      const radius = mine ? 4 : Math.min(7, Math.max(3, length - 7))
-      aim = {
-        x: base.x + (radius * (incoming.x - base.x)) / length,
-        y: base.y + (radius * (incoming.y - base.y)) / length,
-      }
-    }
-    const spots = new Map<number, Point>()
-    for (const r of anchors) {
-      const box = b.products[r.type]!
-      for (let y = r.y - d.height - d.adjacent; y <= r.y + box.height + d.adjacent; y++)
-        for (let x = r.x - d.width - d.adjacent; x <= r.x + box.width + d.adjacent; x++) {
-          const k = y * b.width + x
-          if (spots.has(k) || this.tried.has(type + ':' + k)) continue
-          const p = { x, y }
-          if (canPlace(b, rows, player, type, p, busy)) spots.set(k, p)
-        }
-    }
-    let score = Infinity,
-      winner: Point | null = null
-    for (const p of spots.values()) {
-      let penalty = 0
-      for (const q of ring(p, d.width, d.height)) if (busy.has(q.y * b.width + q.x)) penalty += 12
-      const value =
-        dist({ x: p.x + Math.floor(d.width / 2), y: p.y + Math.floor(d.height / 2) }, aim) + penalty
-      if (value < score) {
-        score = value
-        winner = p
-      }
-    }
-    if (winner) this.tried.add(type + ':' + (winner.y * b.width + winner.x))
-    return winner
-  }
   step(tick: number) {
     if (tick % this.cadence || this.last === tick) return
     const previous = this.last
@@ -382,16 +302,35 @@ export class Bot {
     const count = (k: string) => my.filter((r) => role(r.type, k)).length
     const send = (type: string, payload: PlayerIntent['payload']) =>
       this.seat.input.submit({ type, payload })
+    // Selling frees the controller immediately. Re-query prerequisites
+    // next decision before spending the refund or using a captured factory.
+    const captives = my.filter(
+      (r) =>
+        r.combat?.controlled &&
+        building(products[r.type]!) &&
+        products[r.type]!.sellable &&
+        !role(r.type, 'yard') &&
+        !(role(r.type, 'tankbunker') && r.combat.passengers) &&
+        !r.combat.construction,
+    )
+    if (captives.length) {
+      for (const r of captives) send('order:sell', { entity: r.id })
+      return
+    }
     const mask = new Set(info.visible)
     this.observeBridges(h, mask, my, previous)
     const mobilized = my.find((u) => role(u.type, 'mcv'))
-    if (tick === 0 && mobilized) this.bases = this.plan(mobilized.type)
+    if (tick === 0 && mobilized && count('mcv') === 1) this.bases = this.plan(mobilized.type)
     const bases = this.bases ?? b.starts
     const yard = my.find((u) => role(u.type, 'yard'))
     const home = yard ? middle(yard, b) : (bases[player - 1] ?? my[0])
     if (!home) return
     for (const unit of my)
-      if (role(unit.type, 'mcv') && unit.own?.order.kind === 'idle') {
+      if (
+        (!this.campaign || (!yard && tick < 1800 && count('mcv') === 1)) &&
+        role(unit.type, 'mcv') &&
+        unit.own?.order.kind === 'idle'
+      ) {
         if (!yard && this.bases && dist(home, unit) > 0 && this.departure < 3 && tick < 1800) {
           this.departure++
           send('order:move', { entity: unit.id, x: home.x, y: home.y })
@@ -412,7 +351,8 @@ export class Bot {
     for (const r of enemy) if (building(products[r.type]!)) this.objectives.set(r.id, middle(r, b))
     for (const [key, p] of this.objectives)
       if (mask.has(p.x + p.y * b.width) && !enemy.some((r) => r.id === key)) this.objectives.delete(key)
-    const inAir = (r: Row) => units[r.type]!.movement === 'air' && !r.combat?.parked
+    const inAir = (r: Row) =>
+      !!r.combat?.landing || (units[r.type]!.movement === 'air' && !r.combat?.parked)
     const groundTargets = enemy.filter((r) => !inAir(r))
     if (groundTargets.length) {
       this.lastContact = tick
@@ -469,9 +409,7 @@ export class Bot {
       this.survey = tick
       this.nextTarget++
     }
-    const available = h.available.filter(
-      (id) => !products[id]!.faction || products[id]!.faction === h.faction,
-    )
+    const available = h.available.filter((id) => !h.locked[id])
     const select = (lane: Lane, fn: (id: string) => boolean) =>
       available
         .filter((id) => products[id]!.group === lane && fn(id))
@@ -481,24 +419,52 @@ export class Bot {
       if (id && !job(lane) && h.credits >= Math.min(300, units[id]!.cost))
         send('build:queue', { type: id })
     }
+    const field = front(
+      b,
+      this.style,
+      tick,
+      info,
+      rows,
+      home,
+      destinations,
+      target,
+      (mode, from, to) => this.connected(mode, from, to),
+      send,
+      this.gaps,
+    )
     for (const lane of ['structure', 'defense'] as const) {
       const head = job(lane)
       if (!head || head.work < products[head.type]!.time * 1000) continue
-      const at = this.site(rows, player, head.type, home, target, h.fields)
-      if (at) send('build:place', { type: head.type, ...at })
-      else {
+      const at = site(field, head.type, !!this.campaign, this.tried)
+      if (at) {
+        this.tried.add(head.type + ':' + (at.y * b.width + at.x))
+        // A defense and a structure may finish in the same step.
+        if (this.campaign)
+          for (const p of footprint(at, products[head.type]!)) {
+            const key = p.y * b.width + p.x
+            field.blocked().add(key)
+            field.foundations().add(key)
+          }
+        send('build:place', { type: head.type, ...at })
+      } else {
         send('build:cancel', { lane })
         this.tried.clear()
       }
     }
     const provide = (name: string) => select('structure', (id) => products[id]!.provides.includes(name))
     const miners = my.filter((r) => role(r.type, 'miner') && !role(r.type, 'worker'))
-    const extractor = provide('proc')
+    const stranded =
+      this.campaign &&
+      miners.some((r) => !role(r.type, 'slave-mine')) &&
+      !my.some((r) => field.truckDepot(r.type))
+        ? select('structure', field.truckDepot)
+        : undefined
+    const extractor = stranded ?? (this.campaign ? field.find('structure', 'proc') : provide('proc'))
     const fieldBase = count('refinery') > 0 || miners.some((r) => role(r.type, 'slave-mine'))
     const rollout = !!this.campaign && my.some((r) => products[r.type]!.bonus && r.combat?.construction)
     const missingEconomy =
       !rollout &&
-      (!fieldBase || (!miners.length && !has('factory') && !count('slave-mine'))) &&
+      (!!stranded || !fieldBase || (!miners.length && !has('factory') && !count('slave-mine'))) &&
       !!extractor
     const ground = Object.keys(products).find(
       (id) => role(id, 'tank') && products[id]!.faction === h.faction,
@@ -507,16 +473,29 @@ export class Bot {
     const oilMode = !Object.values(products).some(
       (p) => p.tech >= 0 && p.tech <= 10 && p.provides.includes('proc'),
     )
-    const replacement = missingEconomy
-      ? extractor
-      : !rollout && !miners.length && !count('slave-mine')
-        ? select('vehicle', (id) => role(id, 'miner'))
-        : undefined
+    const pendingMine = job('structure')?.type
+    const replacing = pendingMine && products[pendingMine]!.bonus && role(pendingMine, 'refinery')
+    const replacement =
+      replacing && !miners.length && !rollout
+        ? pendingMine
+        : missingEconomy
+          ? extractor
+          : !rollout && !miners.length && !count('slave-mine')
+            ? select('vehicle', (id) => role(id, 'miner'))
+            : undefined
     // built also counts infantry. A finished dog does not turn a funded first
     // refinery into an emergency and must not freeze the infantry lane.
     const opening = this.campaign && !h.harvested && !has('factory') && h.credits >= 3000
+    const depleted = !!this.campaign && !oilMode && !rollout && oilRecovery(field)
     const rescue =
-      !opening && !oilMode && !h.fundsPerPeriod && replacement && h.built >= 3 ? replacement : undefined
+      !opening &&
+      !depleted &&
+      !oilMode &&
+      (h.fundsPerPeriod <= 12 || (h.harvested && h.fields.length)) &&
+      replacement &&
+      (h.built >= 3 || fieldBase || stranded)
+        ? replacement
+        : undefined
     this.savings = rescue ? this.savings + this.cadence : 0
     if (rescue) {
       const lane = products[rescue]!.group as Lane
@@ -534,25 +513,13 @@ export class Bot {
           refund += current.paid
         }
       }
-      if (h.credits + refund < remaining && this.savings >= 120) {
-        const assets = my.filter((u) => {
-          const d = products[u.type]!
-          return (
-            d.sellable &&
-            !role(u.type, 'yard') &&
-            !role(u.type, 'refinery') &&
-            !d.income &&
-            (!d.producers.includes('vehicle') ||
-              my.filter((a) => products[a.type]!.producers.includes('vehicle')).length > 1) &&
-            (!d.provides.includes('power') || h.supply - d.power > 0)
-          )
-        })
-        const priority = (r: Row) =>
-          products[r.type]!.group === 'defense' ? 0 : products[r.type]!.provides.includes('tech') ? 1 : 2
-        assets.sort((a, c) => priority(a) - priority(c) || units[c.type]!.cost - units[a.type]!.cost)
-        if (assets[0]) {
-          send('order:sell', { entity: assets[0].id })
+      if (h.credits + refund + 6 * h.fundsPerPeriod < remaining && this.savings >= 120) {
+        const cash = h.credits + refund + (job(lane)?.type === rescue ? job(lane)!.paid : 0)
+        const sale = emergencySale(field, extractor, !miners.length, cash)
+        if (sale) {
+          send('order:sell', { entity: sale.asset.id })
           this.savings = 0
+          if (sale.replan) return
         }
       }
       if (!job(lane)) send('build:queue', { type: rescue })
@@ -641,22 +608,10 @@ export class Bot {
         send('order:move', { entity: engineer.id, x: destination.x, y: destination.y })
     }
     if (this.campaign) {
-      const field = front(
-        b,
-        this.style,
-        tick,
-        info,
-        rows,
-        home,
-        destinations,
-        target,
-        (mode, from, to) => this.connected(mode, from, to),
-        send,
-      )
       this.campaign.step(
         field,
         oilMode,
-        !!rescue,
+        !!rescue || depleted,
         bridgeGroup !== undefined ? engineer : undefined,
         bridgeGroup !== undefined && !engineer,
       )
