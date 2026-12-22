@@ -199,7 +199,13 @@ export function front(
   const changed = h.breached.length ? new Set([...gaps, ...h.breached]) : gaps
   let busy: Set<number> | undefined
   const blocked = () =>
-    (busy ??= occupied(b, rows, [...b.minerals.filter((p) => !visible(p)), ...h.fields], changed))
+    (busy ??= occupied(
+      b,
+      rows,
+      [...b.minerals.filter((p) => !visible(p)), ...h.fields],
+      changed,
+      h.rubble,
+    ))
   // Ore and moving units block construction, but do not seal a driveway.
   let solid: Set<number> | undefined
   const foundations = () =>

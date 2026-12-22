@@ -99,7 +99,15 @@ export function abilities(f: Front) {
   const { my, products, h, ready, issue, objective, enemies, center } = f
   const charged = my.filter((r) => {
     const d = products[r.type]!
-    return d.special && ready(r) && (!h.low || !d.powered) && r.own!.status?.charge === d.charge
+    return (
+      d.special &&
+      !(d.special === 'storm' && h.storm) &&
+      !(d.special === 'control' && h.dominatorUntil) &&
+      !r.combat?.controlled &&
+      !(r.own?.status?.abilityPaused ?? !ready(r)) &&
+      (!h.low || !(d.abilityPowered ?? d.powered)) &&
+      r.own!.status?.charge === d.charge
+    )
   })
   if (!charged.length) return
   const deployed: number[] = []

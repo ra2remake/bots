@@ -743,6 +743,8 @@ export class Bot {
         send('order:repair', { entity: r.id })
       if (
         spec.special &&
+        !(spec.special === 'storm' && h.storm) &&
+        !(spec.special === 'control' && h.dominatorUntil) &&
         state?.charge === spec.charge &&
         ['strike', 'storm', 'control', 'airdrop', 'scan'].includes(spec.special)
       )

@@ -154,7 +154,9 @@ export function emergencySale(f: Front, extractor: string | undefined, noTrucks:
   const depots = my.filter((r) => f.truckDepot(r.type))
   const spare = noTrucks && depots.length > 1
   if (h.fundsPerPeriod > 12 && !spare) return
-  const sale = (r: Row) => Math.floor((units[r.type]!.cost * r.hp * (b.refund ?? 50)) / (r.maxHp * 100))
+  const sale = (r: Row) =>
+    r.own?.status?.saleValue ??
+    Math.floor((units[r.type]!.cost * r.hp * (b.refund ?? 50)) / (r.maxHp * 100))
   const selling = (r: Row) => products[r.type]!.sellable && !r.combat?.construction && sale(r) > 0
   // The last refinery unlocks a cheaper truck. Only exchange it for a new
   // refinery if that includes a miner and the total proceeds cover it.
