@@ -9,7 +9,7 @@ import type { BotSeat, Briefing } from '../bot.js'
 // Work exclusively from this seat's contacts. Expanded foundations are
 // inserted in observation order so distant enemies can be culled without
 // changing a tie or how reservations affect the next friendly attacker.
-function nearbyTargets(b: Briefing, enemies: Row[], force: number) {
+function nearbyTargets(b: Briefing, enemies: Row[], force: readonly Row[]) {
   const size = 8
   const targets = enemies
     .filter((r) => !r.combat?.shield && !r.combat?.phasing)
@@ -43,12 +43,15 @@ function nearbyTargets(b: Briefing, enemies: Row[], force: number) {
         bottom: target.y + t.height - 1,
       }
     })
-  if (targets.length * force < 16384) return (_r: Row) => targets
+  if (targets.length * force.length < 16384) return (_r: Row) => targets
   const columns = Math.ceil(b.width / size)
   // A portable rifle need not scan the extra ring used by long-range
   // artillery. Build each range only if the army actually uses it.
   function index(radius: number) {
-    const bins: (typeof targets | undefined)[] = []
+    // Only sectors containing our units will be queried. Append to those
+    // sectors in the original target order so ties still select the same row.
+    const bins: (typeof targets | undefined)[] = Array(columns * Math.ceil(b.tiles.length / size))
+    for (const r of force) bins[Math.floor(r.y / size) * columns + Math.floor(r.x / size)] ??= []
     for (const item of targets) {
       const left = Math.max(0, Math.floor((item.target.x - radius) / size))
       const right = Math.min(columns - 1, Math.floor((item.right + radius) / size))
@@ -57,8 +60,7 @@ function nearbyTargets(b: Briefing, enemies: Row[], force: number) {
       for (let y = top; y <= bottom; y++)
         for (let x = left; x <= right; x++) {
           const key = y * columns + x
-          const list = (bins[key] ??= [])
-          list.push(item)
+          bins[key]?.push(item)
         }
     }
     return bins
@@ -274,7 +276,7 @@ export class Vanguard {
     const { units, products, guns, weapons } = this.b
     const managed = new Set<number>()
     const reserved = new Map<number, number>()
-    const near = nearbyTargets(this.b, enemies, my.length)
+    const near = nearbyTargets(this.b, enemies, my)
     for (const r of my) {
       const d = products[r.type]!,
         u = units[r.type]!,

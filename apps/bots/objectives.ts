@@ -6,23 +6,23 @@ import { distance, type Front } from './front.js'
 // Do not steer the entire army at a remote captured derrick. Score a flank
 // by its production value and local opposition, not the global enemy count.
 export function objectives(f: Front) {
-  const { enemies, home, units, tag, products, provides, armed } = f
-  const sites = enemies.filter((r) => building(products[r.type]!) && !tag(r.type, 'insignificant'))
-  const defenders = enemies.filter((r) => armed(r) && !tag(r.type, 'worker'))
+  const { enemies, home, units, profile, armedEnemies } = f
+  const sites = enemies.filter((r) => profile[r.type]!.priority)
+  if (!sites.length) return []
+  // Index defenders by the nine-row bands they can threaten. Preserve
+  // observation order for identical floating-point sums and target ties.
+  const bands: { x: number; y: number; weight: number }[][] = []
+  for (const e of armedEnemies) {
+    if (profile[e.type]!.worker) continue
+    const defender = { x: e.x, y: e.y, weight: Math.min(9, units[e.type]!.cost / 100) }
+    const band = Math.floor(e.y / 9)
+    for (let i = Math.max(0, band - 1); i <= band + 1; i++) (bands[i] ??= []).push(defender)
+  }
   function cost(r: Row) {
-    const importance = tag(r.type, 'superweapon')
-      ? 50
-      : tag(r.type, 'yard')
-        ? 40
-        : provides(r.type, 'factory') || provides(r.type, 'proc') || products[r.type]!.power >= 1000
-          ? 35
-          : provides(r.type, 'barracks')
-            ? 25
-            : 12
-    const guard = defenders.reduce(
-      (sum, e) => sum + (distance(r, e) < 9 ** 2 ? Math.min(9, units[e.type]!.cost / 100) : 0),
-      0,
-    )
+    const importance = profile[r.type]!.priority
+    let guard = 0
+    for (const defender of bands[Math.floor(r.y / 9)] ?? [])
+      if (distance(r, defender) < 9 ** 2) guard += defender.weight
     return Math.sqrt(distance(r, home)) + guard - importance + (r.hp / r.maxHp) * 10
   }
   const targets = sites.map((r) => ({ r, cost: cost(r) })).sort((a, b) => a.cost - b.cost)
@@ -32,12 +32,11 @@ export function objectives(f: Front) {
 }
 
 export function protectMines(f: Front) {
-  const { my, force, tag, home, enemies, assigned, armed } = f
-  for (const mine of my) {
+  const { mines, force, tag, home, armedEnemies, assigned } = f
+  for (const mine of mines) {
     if (distance(mine, home) < 12 ** 2) continue
-    const slave = tag(mine.type, 'slave-mine')
-    if (!slave && (!tag(mine.type, 'miner') || tag(mine.type, 'worker'))) continue
-    const attackers = enemies.filter((e) => armed(e) && distance(mine, e) < 12 ** 2)
+    const slave = f.profile[mine.type]!.slaveMine
+    const attackers = armedEnemies.filter((e) => distance(mine, e) < 12 ** 2)
     if (!slave && !attackers.length) continue
     const escort = force
       .filter(

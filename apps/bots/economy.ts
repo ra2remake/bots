@@ -1,21 +1,11 @@
-import { building } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
 export function economy(f: Front) {
-  const { h, my, products, tag, provides, home } = f
-  const refineries = my.filter((r) => f.truckDepot(r.type))
-  const mines = my.filter((r) => tag(r.type, 'slave-mine'))
-  const miners = my.filter(
-    (r) =>
-      tag(r.type, 'miner') &&
-      !tag(r.type, 'slave-mine') &&
-      !tag(r.type, 'worker') &&
-      !building(products[r.type]!),
-  )
+  const { h, products, home, miners, factories } = f
+  const refineries = f.refineries.filter((r) => f.truckDepot(r.type))
   const pending = refineries.filter((r) => r.combat?.construction && products[r.type]!.bonus).length
-  const workers = miners.length + mines.length + pending
-  const factories = my.filter((r) => provides(r.type, 'factory')).length
+  const workers = miners.length + f.count('slave-mine') + pending
   const stock = h.credits
   const spare = h.supply - h.demand
   const fields =
@@ -25,22 +15,49 @@ export function economy(f: Front) {
 
 type Economy = ReturnType<typeof economy>
 
+// Only the original, public ore coordinates are fixed. Do not retain
+// visibility, depletion or a depot's assignment between decisions.
+const nearby = new WeakMap<Front['b'], Map<number, Point[]>>()
+function originalFields(b: Front['b'], at: Point) {
+  if (b.minerals.length < 128) return b.minerals
+  let index = nearby.get(b)
+  if (!index) nearby.set(b, (index = new Map()))
+  const key = at.y * b.width + at.x
+  let fields = index.get(key)
+  if (!fields) {
+    fields = b.minerals.filter((p) => distance(at, p) <= 14 ** 2)
+    if (index.size >= 256) index.clear()
+    index.set(key, fields)
+  }
+  return fields
+}
+
 // A remote refinery is the sole unloading point for its own field.
 // Unknown starting patches count until a scout verifies they are empty.
 function separateField(f: Front, r: Row, depots: Row[]) {
   const at = f.center(r)
   const others = depots.filter((p) => p !== r).map(f.center)
   if (!others.length || others.some((p) => distance(p, at) < 10 ** 2)) return false
-  const serves = (p: { x: number; y: number }) =>
-    distance(at, p) <= 14 ** 2 &&
-    others.every((q) => Math.sqrt(distance(p, q)) > Math.sqrt(distance(p, at)) + 4)
+  const serves = (p: Point) => {
+    const d = distance(at, p)
+    if (d > 14 ** 2) return false
+    const limit = Math.sqrt(d) + 4
+    for (const q of others) if (Math.sqrt(distance(p, q)) <= limit) return false
+    return true
+  }
+  // On satellite maps the authorized list can contain thousands of
+  // deposits. Most lie entirely outside this refinery's service area.
+  const fields = f.h.fields
+  for (let i = 0; i < fields.length; i++) {
+    const p = fields[i]!
+    if (Math.abs(p.y - at.y) <= 14 && Math.abs(p.x - at.x) <= 14 && serves(p)) return true
+  }
   return (
-    f.h.fields.some(serves) ||
-    f.b.minerals.some((p) => serves(p) && !f.visible(p)) ||
+    originalFields(f.b, at).some((p) => serves(p) && !f.visible(p)) ||
     f.my.some(
       (u) =>
-        f.tag(u.type, 'miner') &&
         u.own?.status?.mission?.kind === 'gather' &&
+        f.tag(u.type, 'miner') &&
         u.own.status.mission.target &&
         serves(u.own.status.mission.target),
     )
@@ -126,7 +143,7 @@ export function recycle(f: Front, e: Economy) {
     let best = Infinity
     for (const p of f.h.fields) best = Math.min(best, distance(center, p))
     // Do not close the sheltered depot and send every truck to a siege line.
-    const threatened = f.enemies.some((t) => f.armed(t) && distance(center, t) < 20 ** 2)
+    const threatened = f.armedEnemies.some((t) => distance(center, t) < 20 ** 2)
     return best + (threatened ? 100 : 0)
   }
   const surplus = e.refineries

@@ -56,7 +56,7 @@ export function produce(
   const bombardment = !!f.siegeFleet.length || f.enemies.some((r) => r.combat?.missile)
   const danger = threats.length > 0
   const rush = threats.filter((r) => products[r.type]!.group === 'infantry').length
-  const numbers = (id: string | undefined) => my.filter((r) => r.type === id).length
+  const numbers = (id: string | undefined) => (id === undefined ? 0 : (f.types.get(id) ?? 0))
   const tech = has('tech'),
     radar = has('radar')
   const needPower = (id: string | undefined) => !!id && spare + products[id]!.power < 0

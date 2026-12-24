@@ -3,12 +3,7 @@ import { canFire } from './defense.js'
 import { type Front, distance, type TryEntry } from './front.js'
 
 export function strategicValue(f: Front, r: Row) {
-  if (f.products[r.type]!.power >= 1000) return 6
-  if (f.tag(r.type, 'superweapon')) return 5
-  if (f.tag(r.type, 'yard')) return 4
-  if (f.provides(r.type, 'factory')) return 3
-  if (f.provides(r.type, 'tech') || f.tag(r.type, 'refinery')) return 2
-  return 1
+  return f.profile[r.type]!.value
 }
 
 function engage(f: Front, r: Row, target: Row) {

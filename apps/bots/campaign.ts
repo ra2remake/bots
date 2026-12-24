@@ -224,9 +224,8 @@ export class Campaign {
     const urgent =
       groundThreats.length >= 3 || groundThreats.some((r) => f.intruder(r) || distance(r, home) < 9 ** 2)
     const score = (r: Row) => (Math.max(100, units[r.type]!.cost) * r.hp) / r.maxHp
-    const defense = enemies
-      .filter((r) => f.armed(r) && distance(r, objective) < 18 ** 2)
-      .reduce((sum, r) => sum + score(r), 0)
+    let defense = 0
+    for (const r of f.armedEnemies) if (distance(r, objective) < 18 ** 2) defense += score(r)
     const available = force.filter(
       (r) =>
         !assigned.has(r.id) &&
@@ -271,7 +270,7 @@ export class Campaign {
         f.count('bomber') >= 2)
     const finish =
       !f.count('yard') ||
-      (!!targets.length && !enemies.some((r) => f.armed(r) && !tag(r.type, 'worker')) && tick > 14000)
+      (!!targets.length && tick > 14000 && !f.armedEnemies.some((r) => !f.profile[r.type]!.worker))
     const broke = tick > 16000 && !h.queues.vehicle.length && h.credits < 300
     const rhinos = line.filter((r) => tag(r.type, 'tank')).length
     const ready = allies

@@ -3,6 +3,7 @@ import type { Info, Lane, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { Maneuvers } from './maneuvers.js'
+import { sightIndex } from './front.js'
 import { Vanguard } from './vanguard.js'
 
 // Same seat, cadence and tactical controller as Vanguard. Reallocate its
@@ -174,7 +175,7 @@ export class Adaptive extends Vanguard {
     )
     if (!starts.length) return
     this.nextSweep = tick + 600
-    const mask = new Set(info.visible)
+    const mask = sightIndex(info.visible, b.width * b.tiles.length)
     let sent = 0
     for (const r of my) {
       const unit = b.units[r.type]!,

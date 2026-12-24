@@ -1,8 +1,45 @@
 import { CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { strategicValue } from './missions.js'
 import { canFire } from './defense.js'
 import { distance, type Front } from './front.js'
+
+// Inland sites often have no firing position at all. Cache the connected
+// cells in original ring order, never the ship, enemy or chosen destination.
+// A bridge change creates a new connectivity index for that seat.
+type Zones = ReturnType<Front['zones']>
+const coasts = new WeakMap<Zones, Map<string, Point[][]>>()
+function firingCells(
+  f: Front,
+  zones: Zones,
+  origin: number,
+  target: Row,
+  radius: number,
+  minimum: number,
+) {
+  const d = f.products[target.type]!
+  const key = [origin, target.x, target.y, d.width, d.height, radius, minimum].join(':')
+  let cache = coasts.get(zones)
+  if (!cache) coasts.set(zones, (cache = new Map()))
+  const hit = cache.get(key)
+  if (hit) return hit
+  const at = f.center(target)
+  const result: Point[][] = []
+  for (let n = Math.floor(radius); n >= Math.max(1, Math.floor(minimum / Math.SQRT2)); n--) {
+    const cells: Point[] = []
+    for (const q of ring(at, 1, 1, n)) {
+      if (zones.at(q) !== origin) continue
+      const range = distance(q, nearest(q, target, d))
+      if (range <= radius ** 2 && range >= minimum ** 2) cells.push(q)
+    }
+    if (cells.length) result.push(cells)
+  }
+  if (radius <= 32) {
+    if (cache.size >= 256) cache.delete(cache.keys().next().value!)
+    cache.set(key, result)
+  }
+  return result
+}
 
 // Short-circuit common in-range shots. For inland targets search the
 // connected water inside the actual firing circle before committing a ship.
@@ -49,27 +86,25 @@ function bombard(f: Front, ship: Row, targets: Row[], hostile: Row[], radius: nu
       (r) => f.tag(r.type, 'artillery') || f.products[r.type]!.producers.includes('naval'),
     ),
   ]
-  const move = f.units[ship.type]!.movement
+  const zones = f.zones(f.units[ship.type]!.movement)
+  const origin = zones.at(ship)
+  if (!origin) return undefined
   const guards = hostile.filter((e) => f.armed(e))
   const minimum =
     (f.b.weapons[torpedo ? d.secondary : f.units[ship.type]!.weapons[0]!]!.minimum ?? 0) / CELL
   for (const r of options) {
     if (water(r)) {
-      if (canFire(f, ship, r) && f.connected(move, ship, r)) return r
+      if (canFire(f, ship, r) && zones.at(r) === origin) return r
       continue
     }
     // Stay on the outer edge of the firing circle. An attack order by
     // itself might pick a much closer tile inside a hostile escort screen.
-    const at = f.center(r)
-    for (let n = Math.floor(radius); n >= Math.max(1, Math.floor(minimum / Math.SQRT2)); n--) {
+    for (const cells of firingCells(f, zones, origin, r, radius, minimum)) {
       let best,
         cost = Infinity
-      for (const q of ring(at, 1, 1, n)) {
+      for (const q of cells) {
         const travel = distance(q, ship)
-        if (travel >= cost || !f.connected(move, ship, q)) continue
-        const range = distance(q, nearest(q, r, f.products[r.type]!))
-        if (range > radius ** 2 || range < minimum ** 2 || guards.some((e) => distance(q, e) < 9 ** 2))
-          continue
+        if (travel >= cost || guards.some((e) => distance(q, e) < 9 ** 2)) continue
         best = q
         cost = travel
       }

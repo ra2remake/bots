@@ -1,4 +1,4 @@
-import { CELL, building } from '@ra2remake/engine/modules/tactics/api.js'
+import { building } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
@@ -54,20 +54,26 @@ export function miningPosts(f: Front, depots: Point[]) {
   return posts
 }
 
+// Repair crews, miners and construction all consult this seat's same
+// observation. Each decision has a new Front, even after restoring a save.
+const fireByFront = new WeakMap<Front, (at: Point, margin?: number) => boolean>()
 // Include the deployed weapon and any occupants. Mobile enemies need
 // room to close during construction and while the crew is on its way.
 export function groundFire(f: Front) {
+  const saved = fireByFront.get(f)
+  if (saved) return saved
   const zones: { at: Point; range: number }[] = []
   for (const r of f.enemies) {
-    if (r.combat?.disabled || f.tag(r.type, 'worker')) continue
+    const profile = f.profile[r.type]!
+    if (r.combat?.disabled || profile.worker) continue
     const d = f.products[r.type]!
-    let range = r.combat?.passengers ? 6 : 0
-    for (const id of [...f.units[r.type]!.weapons, d.secondary, d.alternate])
-      if (id && f.b.weapons[id]?.ground && f.b.guns[id])
-        range = Math.max(range, f.b.guns[id]!.range / CELL)
+    const range = r.combat?.passengers ? Math.max(6, profile.range) : profile.range
     if (range) zones.push({ at: f.center(r), range: range + (building(d) ? 1 : 3) })
   }
-  return (at: Point, margin = 0) => zones.some((z) => distance(at, z.at) <= (z.range + margin) ** 2)
+  const unsafe = (at: Point, margin = 0) =>
+    zones.some((z) => distance(at, z.at) <= (z.range + margin) ** 2)
+  fireByFront.set(f, unsafe)
+  return unsafe
 }
 
 export function isolated(f: Front, at: Point) {

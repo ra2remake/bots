@@ -1,9 +1,9 @@
 import { Campaign } from './bots/campaign.js'
-import { front } from './bots/front.js'
+import { front, forces, sightIndex } from './bots/front.js'
 import type { Strategy } from './bots/roster.js'
 import {
   partners,
-  regions,
+  type regions,
   staticRegions,
   footprint,
   building,
@@ -134,13 +134,14 @@ export class Bot {
   private readonly zones = new Map<string, ReturnType<typeof regions>>()
   private readonly visited = new Set<number>()
   private readonly gaps = new Set<number>()
+  private damage?: { report: NonNullable<Info['economy']>['bridgeDamage']; broken: number[] }
   private repair: { crew: number; group: number } | undefined
   // Derive lost routes solely from this seat's visible deck sections.
   // Finishing a repair can take the engineer out of sight of the break.
   // Try the route again until a visible gap contradicts that prediction.
   private observeBridges(
     h: NonNullable<Info['economy']>,
-    mask: Set<number>,
+    mask: ReturnType<typeof sightIndex>,
     my: readonly Row[],
     previous: number,
   ) {
@@ -163,50 +164,64 @@ export class Bot {
         }
       this.repair = undefined
     }
+    const blind =
+      h.satellite && this.gaps.size ? sightIndex(h.blind, this.b.width * this.b.tiles.length) : undefined
     for (const k of this.gaps) {
-      if (
-        (mask.has(k) || (h.satellite && !h.blind.includes(k))) &&
-        (h.bridgeDamage[k] ?? 0) < bridgeStrength
-      ) {
+      if ((mask.has(k) || (blind && !blind.has(k))) && (h.bridgeDamage[k] ?? 0) < bridgeStrength) {
         for (const cell of bridges[k]!.keys) this.gaps.delete(cell)
         dirty = true
       }
     }
-    for (const [key, value] of Object.entries(h.bridgeDamage)) {
-      const k = Number(key)
-      if (value < bridgeStrength || this.gaps.has(k)) continue
+    // The authorized bridge report is often identical across turns. Even
+    // then, reapply it after a shroud reset or a predicted repair.
+    const report = h.bridgeDamage
+    if (this.damage?.report !== report || !Object.isFrozen(report)) {
+      const broken = Object.keys(report)
+        .map(Number)
+        .filter((k) => report[k]! >= bridgeStrength)
+      this.damage = { report, broken }
+    }
+    for (const k of this.damage.broken) {
+      if (this.gaps.has(k)) continue
       for (const cell of bridges[k]!.keys) this.gaps.add(cell)
       dirty = true
     }
     if (dirty) this.zones.clear()
   }
-  private connected(movement: string, from: Point, to: Point) {
+  private regions(movement: string) {
     let test = this.zones.get(movement)
     if (!test) {
       const blocked = movement !== 'air' && this.gaps.size ? this.gaps : undefined
-      const { tiles, terrain, levels, diagonal } = this.b
-      test = blocked
-        ? regions(tiles, terrain, levels, movement, diagonal, blocked)
-        : publicTerrain(this.b).zones(movement)
+      test = publicTerrain(this.b).zones(movement, blocked)
       this.zones.set(movement, test)
     }
-    return test(from, to)
+    return test
+  }
+  private connected(movement: string, from: Point, to: Point) {
+    return this.regions(movement)(from, to)
   }
   readonly campaign: Campaign | undefined
+  private readonly tanks = new Map<string, string>()
+  private readonly oilMode: boolean
   constructor(
     private readonly seat: BotSeat,
     private readonly b: Briefing,
     readonly cadence = 15,
     private readonly style: Strategy = 'classic',
   ) {
+    // The briefing is fixed. Keep the first tank in catalogue order
+    // per side, including sides acquired through a captured factory.
+    let yard = false,
+      processor = false
+    for (const [id, d] of Object.entries(b.products)) {
+      const tags = b.units[id]!.tags
+      if (['allies', 'soviet', 'yuri'].includes(d.faction) && tags.includes('yard')) yard = true
+      if (!this.tanks.has(d.faction) && tags.includes('tank')) this.tanks.set(d.faction, id)
+      if (d.tech >= 0 && d.tech <= 10 && d.provides.includes('proc')) processor = true
+    }
+    this.oilMode = !processor
     // Keep the generic controller for small scenarios without the skirmish roster.
-    if (
-      Object.entries(b.products).some(
-        ([id, d]) =>
-          ['allies', 'soviet', 'yuri'].includes(d.faction) && b.units[id]!.tags.includes('yard'),
-      )
-    )
-      this.campaign = new Campaign(b)
+    if (yard) this.campaign = new Campaign(b)
   }
   // Only decisions and knowledge belonging to this seat survive a restore.
   // The public terrain cache and derived connectivity functions are rebuilt.
@@ -295,11 +310,9 @@ export class Bot {
     const player = info.player,
       b = this.b,
       { products, units } = b
-    const my = rows.filter((r) => r.own),
-      enemy = rows.filter((r) => r.owner && !partners(b.teams, r.owner, player))
-    const role = (id: string, k: string) => units[id]!.tags.includes(k)
-    const has = (k: string) => my.some((r) => products[r.type]!.provides.includes(k))
-    const count = (k: string) => my.filter((r) => role(r.type, k)).length
+    const force = forces(b, rows)
+    const { my, tag: role, has, count } = force
+    const enemy = rows.filter((r) => r.owner && !partners(b.teams, r.owner, player))
     const send = (type: string, payload: PlayerIntent['payload']) =>
       this.seat.input.submit({ type, payload })
     // Selling frees the controller immediately. Re-query prerequisites
@@ -317,12 +330,12 @@ export class Bot {
       for (const r of captives) send('order:sell', { entity: r.id })
       return
     }
-    const mask = new Set(info.visible)
+    const mask = sightIndex(info.visible, b.width * b.tiles.length)
     this.observeBridges(h, mask, my, previous)
-    const mobilized = my.find((u) => role(u.type, 'mcv'))
-    if (tick === 0 && mobilized && count('mcv') === 1) this.bases = this.plan(mobilized.type)
+    if (tick === 0 && count('mcv') === 1)
+      this.bases = this.plan(my.find((u) => role(u.type, 'mcv'))!.type)
     const bases = this.bases ?? b.starts
-    const yard = my.find((u) => role(u.type, 'yard'))
+    const yard = my.find((u) => force.profile[u.type]!.yard)
     const home = yard ? middle(yard, b) : (bases[player - 1] ?? my[0])
     if (!home) return
     for (const unit of my)
@@ -348,12 +361,28 @@ export class Bot {
     const destinations = bases
       .filter((_, idx) => !partners(b.teams, idx + 1, player) && !h.eliminatedPlayers.includes(idx + 1))
       .sort((a, p) => dist(a, home) - dist(p, home))
-    for (const r of enemy) if (building(products[r.type]!)) this.objectives.set(r.id, middle(r, b))
-    for (const [key, p] of this.objectives)
-      if (mask.has(p.x + p.y * b.width) && !enemy.some((r) => r.id === key)) this.objectives.delete(key)
     const inAir = (r: Row) =>
       !!r.combat?.landing || (units[r.type]!.movement === 'air' && !r.combat?.parked)
-    const groundTargets = enemy.filter((r) => !inAir(r))
+    const contacts = new Set<number>(),
+      groundTargets: Row[] = []
+    let nearest: Point | undefined,
+      bestRange = Infinity
+    for (const r of enemy) {
+      contacts.add(r.id)
+      const site = building(products[r.type]!)
+      if (site) this.objectives.set(r.id, middle(r, b))
+      if (inAir(r)) continue
+      groundTargets.push(r)
+      if (this.campaign && site && !role(r.type, 'insignificant') && !role(r.type, 'wall')) {
+        const range = dist(home, r)
+        if (range < bestRange) {
+          nearest = r
+          bestRange = range
+        }
+      }
+    }
+    for (const [key, p] of this.objectives)
+      if (!contacts.has(key) && mask.has(p.x + p.y * b.width)) this.objectives.delete(key)
     if (groundTargets.length) {
       this.lastContact = tick
       this.reconnaissance = undefined
@@ -394,26 +423,32 @@ export class Bot {
         }
       }
     }
-    const target =
-      (this.campaign &&
-        groundTargets
-          .filter(
-            (r) => building(products[r.type]!) && !role(r.type, 'insignificant') && !role(r.type, 'wall'),
-          )
-          .sort((x, y) => dist(home, x) - dist(home, y))[0]) ??
-      [...this.objectives.values()].sort((a, p) => dist(home, a) - dist(home, p))[0] ??
-      this.reconnaissance ??
-      start ??
-      home
+    if (!nearest)
+      for (const p of this.objectives.values()) {
+        const range = dist(home, p)
+        if (range < bestRange) {
+          nearest = p
+          bestRange = range
+        }
+      }
+    const target = nearest ?? this.reconnaissance ?? start ?? home
     if (tick - this.survey > 1800) {
       this.survey = tick
       this.nextTarget++
     }
     const available = h.available.filter((id) => !h.locked[id])
-    const select = (lane: Lane, fn: (id: string) => boolean) =>
-      available
-        .filter((id) => products[id]!.group === lane && fn(id))
-        .sort((x, y) => units[x]!.cost - units[y]!.cost)[0]
+    const select = (lane: Lane, fn: (id: string) => boolean) => {
+      let choice: string | undefined,
+        cost = Infinity
+      for (const id of available) {
+        if (products[id]!.group !== lane || !fn(id)) continue
+        if (units[id]!.cost < cost) {
+          choice = id
+          cost = units[id]!.cost
+        }
+      }
+      return choice
+    }
     const job = (lane: Lane) => h.queues[lane][0]
     const queue = (lane: Lane, id: string | undefined) => {
       if (id && !job(lane) && h.credits >= Math.min(300, units[id]!.cost))
@@ -428,9 +463,12 @@ export class Bot {
       home,
       destinations,
       target,
-      (mode, from, to) => this.connected(mode, from, to),
+      (mode) => this.regions(mode),
       send,
       this.gaps,
+      mask,
+      force,
+      enemy,
     )
     for (const lane of ['structure', 'defense'] as const) {
       const head = job(lane)
@@ -466,13 +504,9 @@ export class Bot {
       !rollout &&
       (!!stranded || !fieldBase || (!miners.length && !has('factory') && !count('slave-mine'))) &&
       !!extractor
-    const ground = Object.keys(products).find(
-      (id) => role(id, 'tank') && products[id]!.faction === h.faction,
-    )
+    const ground = this.tanks.get(h.faction)
     const island = !!ground && !this.connected(units[ground]!.movement, home, target)
-    const oilMode = !Object.values(products).some(
-      (p) => p.tech >= 0 && p.tech <= 10 && p.provides.includes('proc'),
-    )
+    const oilMode = this.oilMode
     const pendingMine = job('structure')?.type
     const replacing = pendingMine && products[pendingMine]!.bonus && role(pendingMine, 'refinery')
     const replacement =

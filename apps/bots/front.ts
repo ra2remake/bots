@@ -1,7 +1,7 @@
-import { building, ring, partners } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Info, Row, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, ring, CELL } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Info, Row, Point, Lane, regions } from '@ra2remake/engine/modules/tactics/api.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
-import { occupied } from '@ra2remake/engine/apps/briefing.js'
+import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
 
@@ -22,6 +22,126 @@ export type Route = (movement: string, from: Point, to: Point) => boolean
 export type Send = (type: string, data: PlayerIntent['payload']) => void
 export type TryEntry = (unit: Row, site?: number) => boolean
 
+// A dense bitset makes scouting tests independent of the number of explored
+// cells. Only immutable, already authorized lists are safe to reuse.
+type Mask = Pick<ReadonlySet<number>, 'has'>
+const masks = new WeakMap<readonly number[], Mask>()
+export function sightIndex(cells: readonly number[], size: number): Mask {
+  const saved = masks.get(cells)
+  if (saved) return saved
+  if (cells.length < 64 || size > cells.length * 1024) return new Set(cells)
+  const words = new Uint32Array(Math.ceil(size / 32))
+  for (let i = 0; i < cells.length; i++) {
+    const key = cells[i]!
+    if (!Number.isInteger(key) || key < 0 || key >= size) return new Set(cells)
+    words[key >>> 5] = words[key >>> 5]! | (1 << (key & 31))
+  }
+  const result = {
+    has: (key: number) =>
+      Number.isInteger(key) && key >= 0 && key < size && !!(words[key >>> 5]! & (1 << (key & 31))),
+  }
+  if (Object.isFrozen(cells)) masks.set(cells, result)
+  return result
+}
+
+// Only immutable type data is common to different decisions and seats.
+function profiles(b: Briefing) {
+  // Repeated tag checks in a target scan use the same small number of
+  // tags against many unit types. Index both directions once per briefing.
+  const typesByTag: Record<string, Set<string>> = Object.create(null)
+  const profile = Object.fromEntries(
+    Object.entries(b.units).map(([id, unit]) => {
+      const tags = new Set(unit.tags)
+      for (const key of tags) (typesByTag[key] ??= new Set()).add(id)
+      const d = b.products[id]
+      let range = 0
+      if (d)
+        for (const gun of [...unit.weapons, d.secondary, d.alternate])
+          if (gun && b.weapons[gun]?.ground && b.guns[gun])
+            range = Math.max(range, b.guns[gun]!.range / CELL)
+      const value =
+        d && d.power >= 1000
+          ? 6
+          : tags.has('superweapon')
+            ? 5
+            : tags.has('yard')
+              ? 4
+              : d?.provides.includes('factory')
+                ? 3
+                : d?.provides.includes('tech') || tags.has('refinery')
+                  ? 2
+                  : 1
+      return [
+        id,
+        {
+          tags,
+          range,
+          guns: d ? [...unit.weapons, ...d.antiAir, d.secondary] : unit.weapons,
+          value,
+          // The economic priority of a building is fixed by its rules.
+          // Its current health and local defence are scored each turn.
+          priority:
+            !d || !building(d) || tags.has('insignificant')
+              ? 0
+              : tags.has('superweapon')
+                ? 50
+                : tags.has('yard')
+                  ? 40
+                  : d.provides.includes('factory') || d.provides.includes('proc') || d.power >= 1000
+                    ? 35
+                    : d.provides.includes('barracks')
+                      ? 25
+                      : 12,
+          yard: tags.has('yard'),
+          mcv: tags.has('mcv'),
+          refinery: tags.has('refinery'),
+          slaveMine: tags.has('slave-mine'),
+          miner: tags.has('miner') && !tags.has('worker') && !tags.has('slave-mine'),
+          factory: !!d?.provides.includes('factory'),
+          depot: tags.has('refinery') && !d?.worker,
+          asset:
+            tags.has('yard') ||
+            tags.has('superweapon') ||
+            tags.has('refinery') ||
+            (!!d && (d.provides.includes('factory') || d.power >= 1000)),
+          combatant:
+            !!d && !building(d) && !tags.has('scout') && !tags.has('miner') && d.group !== 'aircraft',
+          scout: tags.has('scout'),
+          intruder: tags.has('engineer') || tags.has('spy'),
+          carrier: tags.has('transport') && !tags.has('open'),
+          worker: tags.has('worker'),
+          armed: unit.weapons.length > 0,
+          wall: tags.has('wall'),
+        },
+      ] as const
+    }),
+  )
+  const tag = (id: string, key: string) => typesByTag[key]?.has(id) ?? false
+  return { profile, tag }
+}
+const byBriefing = new WeakMap<Briefing, ReturnType<typeof profiles>>()
+export function forces(b: Briefing, rows: readonly Row[]) {
+  const { products } = b
+  let index = byBriefing.get(b)
+  if (!index) {
+    index = profiles(b)
+    if (Object.isFrozen(b.units) && Object.isFrozen(products)) byBriefing.set(b, index)
+  }
+  const { profile, tag } = index
+  const my = rows.filter((r) => r.own)
+  const counts = new Map<string, number>()
+  const providers = new Set<string>()
+  const types = new Map<string, number>()
+  for (const r of my) types.set(r.type, (types.get(r.type) ?? 0) + 1)
+  for (const [type, n] of types) {
+    for (const key of profile[type]!.tags) counts.set(key, (counts.get(key) ?? 0) + n)
+    for (const key of products[type]!.provides) providers.add(key)
+  }
+  const count = (key: string) => counts.get(key) ?? 0
+  const has = (key: string) => providers.has(key)
+  return { tag, my, types, count, has, profile }
+}
+
 // All transient facts are computed from one seat query. A unit assigned to
 // a mission is unavailable both to the strategic march and to local focus fire.
 export function front(
@@ -33,30 +153,50 @@ export function front(
   home: Point,
   starts: Point[],
   objective: Point,
-  connected: Route,
+  zones: (movement: string) => ReturnType<typeof regions>,
   send: Send,
   gaps: ReadonlySet<number>,
+  states: Mask,
+  { tag, my, types, count, has, profile }: ReturnType<typeof forces>,
+  hostile: readonly Row[],
 ) {
+  const connected: Route = (movement, from, to) => zones(movement)(from, to)
   const { products, units } = b,
     house = info.economy!
-  const tag = (id: string, key: string) => units[id]!.tags.includes(key)
   const provides = (id: string, key: string) => products[id]!.provides.includes(key)
-  const my = rows.filter((r) => r.own)
   // Use the active production network for strategy. The original country
   // still governs national units and is never changed in the simulation.
-  const yards = my.filter((r) => tag(r.type, 'yard'))
-  const producers = my.filter((r) => products[r.type]!.producers.length)
+  // Preserve roster order for escorts, expansion and factory selection.
+  // Classify once per decision. Readiness and assignments still change
+  // between planners, so those checks stay at the point of use.
+  const yards: Row[] = [],
+    producers: Row[] = [],
+    mcvs: Row[] = []
+  const mines: Row[] = [],
+    miners: Row[] = [],
+    refineries: Row[] = []
+  const owned = new Set(types.keys())
+  let factories = 0
+  for (const r of my) {
+    const kind = profile[r.type]!,
+      d = products[r.type]!
+    if (kind.yard) yards.push(r)
+    if (kind.mcv) mcvs.push(r)
+    if (kind.factory) factories++
+    if (d.producers.length) producers.push(r)
+    if (kind.refinery) refineries.push(r)
+    if (kind.miner || kind.slaveMine) mines.push(r)
+    if (kind.miner && !building(d)) miners.push(r)
+    // A mobile slave mine still counts as its deployed structure.
+    if (kind.slaveMine && d.deploy) owned.add(d.deploy)
+  }
   const sides = new Set(producers.map((r) => products[r.type]!.faction).filter(Boolean))
   const lead = yards.length ? yards : producers
   const faction = lead.some((r) => products[r.type]!.faction === house.faction)
     ? house.faction
     : lead.map((r) => products[r.type]!.faction).find(Boolean) || house.faction
   const h = faction === house.faction ? house : { ...house, faction }
-  const enemies = rows.filter(
-    (r) => r.owner && !partners(b.teams, info.player, r.owner) && !tag(r.type, 'wall'),
-  )
-  const count = (key: string) => my.filter((r) => tag(r.type, key)).length
-  const has = (key: string) => my.some((r) => provides(r.type, key))
+  const enemies = hostile.filter((r) => !profile[r.type]!.wall)
   const choices = h.available.filter((id) => !h.locked[id])
   if (sides.size > 1)
     choices.sort(
@@ -70,12 +210,8 @@ export function front(
   const power =
     ['nanrct', 'yapowr', 'napowr', 'gapowr'].find((id) => generators.includes(id)) ??
     generators.sort((a, b) => products[b]!.power - products[a]!.power)[0]
-  const owned = new Set(my.map((r) => r.type))
-  // A moving slave mine is still owned, but only a conventional
-  // refinery accepts cargo from trucks (see dock in harvest).
-  for (const r of my)
-    if (tag(r.type, 'slave-mine') && products[r.type]!.deploy) owned.add(products[r.type]!.deploy)
-  const truckDepot = (id: string) => tag(id, 'refinery') && !products[id]!.worker
+  // Only a conventional refinery accepts cargo from trucks.
+  const truckDepot = (id: string) => profile[id]!.depot
   const preferred: Record<string, string> = {
     proc: 'yarefn',
     barracks: 'yabrck',
@@ -129,28 +265,22 @@ export function front(
     y: r.y + Math.floor(products[r.type]!.height / 2),
   })
   const approach = (r: Row, p: Point, radius = 8) => {
-    const movement = units[r.type]!.movement
-    if (connected(movement, r, p)) return p
-    for (let n = 1; n <= radius; n++)
-      for (const q of ring(p, 1, 1, n)) if (connected(movement, r, q)) return q
+    const region = zones(units[r.type]!.movement).at
+    const origin = region(r)
+    if (!origin) return undefined
+    if (origin === region(p)) return p
+    for (let n = 1; n <= radius; n++) for (const q of ring(p, 1, 1, n)) if (region(q) === origin) return q
     return undefined
   }
   const near = (r: Row) => distance(r, home) <= 22 ** 2
-  const intruder = (r: Row) =>
-    tag(r.type, 'engineer') ||
-    tag(r.type, 'spy') ||
-    (tag(r.type, 'transport') && !tag(r.type, 'open') && !!r.combat?.passengers)
-  const armed = (r: Row) =>
-    !r.combat?.disabled && (units[r.type]!.weapons.length > 0 || !!r.combat?.passengers)
+  const intruder = (r: Row) => {
+    const d = profile[r.type]!
+    return d.intruder || (d.carrier && !!r.combat?.passengers)
+  }
+  const armed = (r: Row) => !r.combat?.disabled && (profile[r.type]!.armed || !!r.combat?.passengers)
+  const armedEnemies = enemies.filter(armed)
   // A Chronosphere landing can bypass the perimeter and hit a remote reactor.
-  const assets = my.filter(
-    (r) =>
-      tag(r.type, 'yard') ||
-      tag(r.type, 'superweapon') ||
-      provides(r.type, 'factory') ||
-      tag(r.type, 'refinery') ||
-      products[r.type]!.power >= 1000,
-  )
+  const assets = my.filter((r) => profile[r.type]!.asset)
   const attackers = new Map<number, Row>()
   for (const { source, site } of h.attacks ?? []) {
     const hit = my.find((r) => r.id === site)
@@ -164,8 +294,8 @@ export function front(
         (intruder(r) && (near(r) || atRisk(r))) ||
         (armed(r) &&
           (distance(r, home) < 17 ** 2 || atRisk(r)) &&
-          !tag(r.type, 'scout') &&
-          !tag(r.type, 'worker')),
+          !profile[r.type]!.scout &&
+          !profile[r.type]!.worker),
     )
     .sort(
       (x, y) =>
@@ -179,37 +309,36 @@ export function front(
       tag(r.type, 'artillery') &&
       (attackers.has(r.id) || assets.some((a) => distance(a, r) <= 33 ** 2)),
   )
-  const combatant = (r: Row) =>
-    !building(products[r.type]!) &&
-    armed(r) &&
-    !tag(r.type, 'scout') &&
-    !tag(r.type, 'miner') &&
-    products[r.type]!.group !== 'aircraft'
+  const combatant = (r: Row) => profile[r.type]!.combatant && armed(r)
   const force = my.filter((r) => combatant(r) && ready(r))
   const armor = force.filter(
     (r) => products[r.type]!.group === 'vehicle' && units[r.type]!.movement !== 'air',
   )
   const land = starts.some((at) => connected('foot', home, at))
   const close = land && !!starts[0] && distance(home, starts[0]) < 42 ** 2
-  const states = new Set(info.visible)
-  const visible = (at: Point) => {
-    const k = at.y * b.width + at.x
-    return states.has(k) || (h.satellite && !h.blind.includes(k))
-  }
+  const blind = h.satellite ? sightIndex(h.blind, b.width * b.tiles.length) : undefined
+  const inSight = (k: number) => states.has(k) || (!!blind && !blind.has(k))
+  const visible = (at: Point) => inSight(at.y * b.width + at.x)
   const changed = h.breached.length ? new Set([...gaps, ...h.breached]) : gaps
-  let busy: Set<number> | undefined
-  const blocked = () =>
-    (busy ??= occupied(
-      b,
-      rows,
-      [...b.minerals.filter((p) => !visible(p)), ...h.fields],
-      changed,
-      h.rubble,
-    ))
+  let busy: PlacementMask | undefined
+  const blocked = () => {
+    if (!busy) {
+      busy = placementMask(b, rows, h.fields, changed, h.rubble)
+      // The briefing supplies only unseen ore. With full satellite
+      // coverage the seat's own field list already covers the whole map.
+      if (!blind || h.blind.length)
+        for (let i = 0; i < b.minerals.length; i++) {
+          const p = b.minerals[i]!
+          const k = p.y * b.width + p.x
+          if (!inSight(k)) busy.add(k)
+        }
+    }
+    return busy
+  }
   // Ore and moving units block construction, but do not seal a driveway.
-  let solid: Set<number> | undefined
+  let solid: PlacementMask | undefined
   const foundations = () =>
-    (solid ??= occupied(
+    (solid ??= placementMask(
       b,
       rows.filter((r) => building(products[r.type]!)),
       [],
@@ -253,6 +382,12 @@ export function front(
     sides,
     power,
     owned,
+    types,
+    mcvs,
+    factories,
+    refineries,
+    mines,
+    miners,
     truckDepot,
     stage,
     regroup,
@@ -267,10 +402,12 @@ export function front(
     starts,
     objective,
     connected,
+    zones,
     send,
     products,
     units,
     tag,
+    profile,
     provides,
     my,
     enemies,
@@ -290,6 +427,7 @@ export function front(
     near,
     intruder,
     armed,
+    armedEnemies,
     threats,
     attackers,
     siegeFleet,

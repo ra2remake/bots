@@ -2,7 +2,7 @@ import { building, CELL, ring, type staticRegions } from '@ra2remake/engine/modu
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { occupied, type Briefing } from '@ra2remake/engine/apps/briefing.js'
+import { placementMask, type PlacementMask, type Briefing } from '@ra2remake/engine/apps/briefing.js'
 
 type Attempt = { key: string; at: number; cell: number; tries: number }
 const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
@@ -13,7 +13,7 @@ const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
 export class Maneuvers {
   private attempts = new Map<number, Attempt>()
   private contacts = new Map<number, Row>()
-  private blocked: Set<number> | undefined
+  private blocked: PlacementMask | undefined
   constructor(
     private readonly b: Briefing,
     private readonly routes: ReturnType<typeof staticRegions>,
@@ -51,7 +51,7 @@ export class Maneuvers {
     const r = min ? Math.min(Math.floor(max), Math.ceil(min) + 2) : Math.min(4, tries)
     let spot: Point | undefined,
       best = Infinity
-    this.blocked ??= occupied(this.b, [...this.contacts.values()], [])
+    this.blocked ??= placementMask(this.b, [...this.contacts.values()], [])
     for (const p of ring(goal, w, h, r)) {
       const tile = tiles[p.y]?.[p.x]
       if (

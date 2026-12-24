@@ -69,20 +69,32 @@ export function seaway(f: Front, allowTransport = false) {
       f.armed(r),
   )
   const objectives = assets.length ? assets.map(f.center) : f.starts
-  const waters: { at: Point; useful: boolean }[] = []
+  const region = f.zones(movement).at
+  const waters = new Map<number, boolean>()
+  const inRange = (area: number, target: Point) => {
+    if (region(target) === area) return true
+    // Only existence matters. Scan the disk without allocating ring points.
+    const radius = Math.floor(range)
+    const p = { x: 0, y: 0 }
+    for (let dy = -radius; dy <= radius; dy++) {
+      p.y = target.y + dy
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > range ** 2) continue
+        p.x = target.x + dx
+        if (region(p) === area) return true
+      }
+    }
+    return false
+  }
   return (at: Point) => {
-    const found = waters.find((w) => f.connected(movement, at, w.at))
-    if (found) return found.useful
+    const area = region(at)
+    const found = waters.get(area)
+    if (found !== undefined) return found
     const useful =
       !!(landing && f.connected('hover', at, landing.shore) && f.connected('hover', at, f.home)) ||
-      objectives.some((target) => {
-        if (f.connected(movement, at, target)) return true
-        for (let n = 0; n <= range; n++)
-          for (const p of ring(target, 1, 1, n))
-            if (distance(p, target) <= range ** 2 && f.connected(movement, at, p)) return true
-        return false
-      })
-    waters.push({ at, useful })
+      (area > 0 && objectives.some((target) => inRange(area, target)))
+    // Impassable cells have no shared component, even if hovercraft can land.
+    if (area > 0) waters.set(area, useful)
     return useful
   }
 }
@@ -150,7 +162,7 @@ function factoryAccess(f: Front, type: string) {
 export function site(f: Front, type: string, campaign: boolean, tried?: ReadonlySet<string>) {
   const { b, my, home, products, units, tag, center, connected, objective } = f
   const d = products[type]!,
-    busy = new Set(f.blocked())
+    busy = f.blocked().copy()
   if (!campaign) for (const p of b.minerals) busy.add(p.y * b.width + p.x)
   if (campaign)
     for (const r of my) {

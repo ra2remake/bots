@@ -1,4 +1,4 @@
-import { occupied } from '@ra2remake/engine/apps/briefing.js'
+import { placementMask } from '@ra2remake/engine/apps/briefing.js'
 import { CELL, building, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
@@ -45,6 +45,7 @@ function formation(f: Front, range: number, teleport: boolean) {
       !p.combat?.missile &&
       (!teleport || (f.units[p.type]!.movement !== 'air' && !p.combat?.lifted)),
   )
+  const eligible = new Set(candidates)
   let best: { origin: Point; group: Row[] } | undefined,
     score = 0
   for (const r of candidates) {
@@ -53,7 +54,7 @@ function formation(f: Front, range: number, teleport: boolean) {
       const tile = f.b.tiles[origin.y]?.[origin.x]
       if (!tile) continue
       const affected = mobile.filter((p) => inside(origin, p, range))
-      if (affected.some((p) => !candidates.includes(p))) continue
+      if (affected.some((p) => !eligible.has(p))) continue
       const value = affected.reduce((sum, p) => sum + f.units[p.type]!.cost + 600, 0)
       if (value > score) {
         score = value
@@ -66,7 +67,8 @@ function formation(f: Front, range: number, teleport: boolean) {
 
 function landing(f: Front, target: Row, origin: Point, group: Row[]) {
   const d = f.products[target.type]!,
-    busy = occupied(f.b, f.rows, [])
+    busy = placementMask(f.b, f.rows, []),
+    guards = f.armedEnemies
   let best: Point | undefined,
     risk = Infinity
   for (const p of ring(target, d.width, d.height, 4)) {
@@ -86,7 +88,7 @@ function landing(f: Front, target: Row, origin: Point, group: Row[]) {
       })
     )
       continue
-    const score = f.enemies.filter((e) => f.armed(e)).reduce((s, e) => s + 100 / (1 + distance(p, e)), 0)
+    const score = guards.reduce((s, e) => s + 100 / (1 + distance(p, e)), 0)
     if (score < risk) {
       risk = score
       best = p
@@ -112,12 +114,28 @@ export function abilities(f: Front) {
   if (!charged.length) return
   const deployed: number[] = []
   const used = new Set<string>()
-  const allies = f.rows.filter((u) => u.owner && !enemies.includes(u) && !f.tag(u.type, 'wall'))
+  // Scans and shields are often ready for many consecutive decisions.
+  // Only rank a target list or test friendly fire when the cast needs it.
+  let friendly: Row[] | undefined, targets: Row[] | undefined, vulnerable: Row[] | undefined
+  function allies() {
+    if (friendly) return friendly
+    const hostile = new Set(enemies)
+    return (friendly = f.rows.filter((u) => u.owner && !hostile.has(u) && !f.tag(u.type, 'wall')))
+  }
+  const hostiles = () =>
+    (vulnerable ??= enemies.filter((u) => !u.combat?.missile && !u.combat?.shield && !u.combat?.phasing))
+  function assets() {
+    if (targets) return targets
+    const ranked = []
+    for (const r of enemies) {
+      if (r.combat?.shield) continue
+      const score = priority(f, r)
+      if (score) ranked.push({ r, score })
+    }
+    ranked.sort((a, b) => b.score - a.score || a.r.hp - b.r.hp)
+    return (targets = ranked.map((item) => item.r))
+  }
   const publicThreat = h.incoming?.find((s) => s.at >= f.tick && s.at - f.tick <= 60)
-  const hostiles = enemies.filter((u) => !u.combat?.missile && !u.combat?.shield && !u.combat?.phasing)
-  const assets = enemies
-    .filter((r) => priority(f, r) && !r.combat?.shield)
-    .sort((a, b) => priority(f, b) - priority(f, a) || a.hp - b.hp)
   for (const r of charged) {
     const { special, range } = products[r.type]!
     if (used.has(special)) continue
@@ -127,7 +145,7 @@ export function abilities(f: Front) {
     }
     if (special === 'shield' || special === 'teleport') {
       const teleport = special === 'teleport'
-      if (teleport && (!assets.length || f.threats.length)) continue
+      if (teleport && (f.threats.length || !assets().length)) continue
       const group = formation(f, range, teleport)
       if (!group) continue
       const { origin } = group
@@ -163,7 +181,7 @@ export function abilities(f: Front) {
         }
         continue
       }
-      for (const target of assets) {
+      for (const target of assets()) {
         const at = landing(f, target, origin, group.group)
         if (!at) continue
         issue(r, 'order:special', {
@@ -200,7 +218,8 @@ export function abilities(f: Front) {
       continue
     }
     if (special === 'airdrop') {
-      const zone = assets[0] ? center(assets[0]) : objective
+      const target = assets()[0]
+      const zone = target ? center(target) : objective
       const at = [...ring(zone, 1, 1, 3)].find((p) => {
         const tile = f.b.tiles[p.y]?.[p.x]
         return tile && f.b.terrain[tile]?.foot && !f.blocked().has(p.y * f.b.width + p.x)
@@ -209,45 +228,54 @@ export function abilities(f: Front) {
       continue
     }
     if (special === 'mutate') {
-      const infantry = hostiles.filter(
+      const infantry = hostiles().filter(
         (e) => products[e.type]!.group === 'infantry' && f.units[e.type]!.movement !== 'air',
       )
       const at = infantry.find(
         (e) =>
-          infantry.filter((p) => distance(p, e) <= range ** 2).length >= 2 &&
-          !allies.some((a) => products[a.type]!.group === 'infantry' && distance(a, e) <= range ** 2),
+          infantry.some((p) => p !== e && distance(p, e) <= range ** 2) &&
+          !allies().some((a) => products[a.type]!.group === 'infantry' && distance(a, e) <= range ** 2),
       )
       if (at) cast(at)
       continue
     }
     if (special !== 'strike' && special !== 'storm' && special !== 'control') continue
     const control = special === 'control'
-    const victims = hostiles.filter(
-      (e) => !building(products[e.type]!) && f.armed(e) && (!control || !f.units[e.type]!.immune),
-    )
-    const clusters = victims.filter(
-      (e) => victims.filter((p) => inside(e, p, range)).length >= (control ? 2 : 4),
-    )
-    const ranked = assets.slice().sort((a, b) => strikePriority(f, b) - strikePriority(f, a))
-    const prioritySites = ranked.filter((t) => strikePriority(f, t) > 1).map(center)
-    const secondary = ranked.filter((t) => strikePriority(f, t) === 1).map(center)
-    const choices = [
-      ...prioritySites,
-      ...(control ? [...clusters, ...secondary] : [...secondary, ...clusters]),
-    ]
     // The Dominator's conversion area is much smaller than the blast.
     const payload = products[r.type]!.payload
     const blast = payload ? (f.b.guns[payload]?.radius ?? 0) / CELL : 0
     const avoid = Math.max(range, blast)
-    const at = choices.find(
-      (p) =>
-        !allies.some((a) => {
-          const d = products[a.type]!
-          const x = Math.max(0, a.x - p.x, p.x - a.x - d.width + 1)
-          const y = Math.max(0, a.y - p.y, p.y - a.y - d.height + 1)
-          return x * x + y * y <= avoid ** 2
-        }),
-    )
+    const safe = (p: Point) =>
+      !allies().some((a) => {
+        const d = products[a.type]!
+        const x = Math.max(0, a.x - p.x, p.x - a.x - d.width + 1)
+        const y = Math.max(0, a.y - p.y, p.y - a.y - d.height + 1)
+        return x * x + y * y <= avoid ** 2
+      })
+    // Stable priority tiers preserve the previous tie order. Stop at the
+    // first usable cluster and once its minimum victim count is reached.
+    const tiers: Row[][] = [[], [], [], []]
+    for (const site of assets()) tiers[strikePriority(f, site)]!.push(site)
+    const site = (tier: number) => {
+      for (const r of tiers[tier]!) {
+        const aim = center(r)
+        if (safe(aim)) return aim
+      }
+      return undefined
+    }
+    const cluster = () => {
+      const victims = hostiles().filter(
+        (e) => !building(products[e.type]!) && f.armed(e) && (!control || !f.units[e.type]!.immune),
+      )
+      const required = control ? 2 : 4
+      for (const e of victims) {
+        let hits = 0
+        for (const p of victims) if (inside(e, p, range) && ++hits >= required) break
+        if (hits >= required && safe(e)) return e
+      }
+      return undefined
+    }
+    const at = site(3) ?? site(2) ?? (control ? (cluster() ?? site(1)) : (site(1) ?? cluster()))
     if (at) cast(at)
   }
   return deployed

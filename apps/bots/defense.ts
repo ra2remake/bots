@@ -132,11 +132,14 @@ export function defend(f: Front) {
   const { threats, force, home, assigned, near, units, products, tag, issue } = f
   if (!threats.length) return
   const first = threats[0]!
+  const agents = threats.filter((e) => f.intruder(e) && units[e.type]!.movement !== 'air')
+  const homeDistance = distance(first, home)
+  // The same frontline applies to every defender this turn. Resolve the
+  // nearest guard once, retaining the first building on equal distance.
+  let guard: Row | null | undefined
   for (const r of force) {
     if (assigned.has(r.id) || !near(r) || products[r.type]!.group === 'naval') continue
-    const agent = threats.find(
-      (e) => f.intruder(e) && distance(r, e) <= 13 ** 2 && units[e.type]!.movement !== 'air',
-    )
+    const agent = agents.find((e) => distance(r, e) <= 13 ** 2)
     if (agent && canFire(f, r, agent)) {
       assigned.add(r.id)
       const order = r.own!.order
@@ -144,18 +147,27 @@ export function defend(f: Front) {
         issue(r, 'order:attack', { target: agent.id })
       continue
     }
-    if (!tag(r.type, 'basic') && !tag(r.type, 'sentry')) continue
-    const inRange = threats.some((e) => distance(e, r) <= 6 ** 2)
-    if (inRange || distance(first, home) < 10 ** 2) continue
-    const guard = f.my
-      .filter(
-        (u) =>
-          products[u.type]!.group === 'defense' &&
-          (tag(u.type, 'guard') || tag(u.type, 'open')) &&
-          distance(u, home) < 15 ** 2,
-      )
-      .sort((a, b) => distance(a, first) - distance(b, first))[0]
-    if (!guard || distance(first, guard) > distance(first, home)) continue
+    if (guard === null || homeDistance < 10 ** 2 || (!tag(r.type, 'basic') && !tag(r.type, 'sentry')))
+      continue
+    if (threats.some((e) => distance(e, r) <= 6 ** 2)) continue
+    if (guard === undefined) {
+      guard = null
+      let best = homeDistance
+      for (const u of f.my) {
+        if (
+          products[u.type]!.group !== 'defense' ||
+          !(tag(u.type, 'guard') || tag(u.type, 'open')) ||
+          distance(u, home) >= 15 ** 2
+        )
+          continue
+        const score = distance(u, first)
+        if (score < best || (!guard && score === best)) {
+          best = score
+          guard = u
+        }
+      }
+    }
+    if (!guard) continue
     assigned.add(r.id)
     if (r.combat?.deployed) continue
     if (distance(r, guard) > 4 ** 2) {
@@ -221,17 +233,26 @@ export function rocketeers(f: Front) {
       f.units[r.type]!.movement === 'air',
   )
   if (!squad.length) return
-  const prey = f.enemies
-    .filter(
-      (r) =>
-        (f.tag(r.type, 'miner') || f.tag(r.type, 'artillery') || f.tag(r.type, 'refinery')) &&
-        canFire(f, squad[0]!, r) &&
-        !f.enemies.some((aa) => f.tag(aa.type, 'antiair') && distance(aa, r) < 12 ** 2),
-    )
-    .sort((a, b) => distance(a, squad[0]!) - distance(b, squad[0]!))[0]
+  let prey: Row | undefined
+  if (squad.length >= 2) {
+    const aa = f.enemies.filter((r) => f.tag(r.type, 'antiair'))
+    let best = Infinity
+    // Preserve the first equally close target in observation order.
+    for (const r of f.enemies) {
+      const score = distance(r, squad[0]!)
+      if (
+        score >= best ||
+        !(f.tag(r.type, 'miner') || f.tag(r.type, 'artillery') || f.tag(r.type, 'refinery'))
+      )
+        continue
+      if (!canFire(f, squad[0]!, r) || aa.some((e) => distance(e, r) < 12 ** 2)) continue
+      prey = r
+      best = score
+    }
+  }
   const lead = f.armor.find((r) => !f.near(r) && f.tag(r.type, 'tank'))
   for (const r of squad) {
-    const target = f.threats.find((e) => canFire(f, r, e)) ?? (squad.length >= 2 ? prey : undefined)
+    const target = f.threats.find((e) => canFire(f, r, e)) ?? prey
     const order = r.own!.order
     if (target) {
       f.assigned.add(r.id)
@@ -377,21 +398,25 @@ export function crush(f: Front) {
   for (const r of f.armor) {
     if (!tag(r.type, 'omnicrusher') || f.assigned.has(r.id)) continue
     const m = r.own!.status?.mission
-    const tank =
-      r.hp * 3 > r.maxHp &&
-      f.enemies
-        .filter(
-          (e) =>
-            !e.combat?.shield &&
-            !e.combat?.phasing &&
-            !e.combat?.lifted &&
-            !tag(e.type, 'omnicrusher') &&
-            products[e.type]!.group === 'vehicle' &&
-            units[e.type]!.movement !== 'air' &&
-            distance(r, e) <= 9 ** 2 &&
-            f.connected(units[r.type]!.movement, r, e),
-        )
-        .sort((a, b) => distance(a, r) - distance(b, r))[0]
+    let tank: Row | undefined
+    let best = Infinity
+    if (r.hp * 3 > r.maxHp)
+      for (const e of f.enemies) {
+        const range = distance(r, e)
+        if (range > 9 ** 2 || range >= best) continue
+        if (
+          !e.combat?.shield &&
+          !e.combat?.phasing &&
+          !e.combat?.lifted &&
+          products[e.type]!.group === 'vehicle' &&
+          units[e.type]!.movement !== 'air' &&
+          !tag(e.type, 'omnicrusher') &&
+          f.connected(units[r.type]!.movement, r, e)
+        ) {
+          tank = e
+          best = range
+        }
+      }
     if (tank) {
       if (m?.kind !== 'escort' || m.target !== tank.id) f.issue(r, 'order:follow', { target: tank.id })
       f.assigned.add(r.id)
@@ -488,16 +513,18 @@ export function holdLine(f: Front, r: Row) {
 export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) {
   const { b, units, tag, products } = f
   const v = units[victim.type]!,
-    d = products[r.type]!
+    d = products[r.type]!,
+    profile = f.profile[r.type]!,
+    target = f.profile[victim.type]!
   if (
     victim.combat?.shield ||
     victim.combat?.phasing ||
     victim.combat?.lifted ||
-    tag(victim.type, 'invulnerable')
+    target.tags.has('invulnerable')
   )
     return false
   if (
-    tag(r.type, 'magnet') &&
+    profile.tags.has('magnet') &&
     !building(products[victim.type]!) &&
     (!['vehicle', 'naval'].includes(products[victim.type]!.group) || v.tags.includes('organic'))
   )
@@ -506,12 +533,13 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     return false
   const air = !!victim.combat?.landing || (v.movement === 'air' && !victim.combat?.parked)
   if (d.landTarget === 'never' && !air && !products[victim.type]!.marine) return false
-  if (tag(r.type, 'ifv') && r.own?.status?.firstPassenger && tag(r.own.status.firstPassenger, 'engineer'))
+  if (
+    profile.tags.has('ifv') &&
+    r.own?.status?.firstPassenger &&
+    tag(r.own.status.firstPassenger, 'engineer')
+  )
     return false
-  const guns =
-    r.combat?.deployed && d.alternate
-      ? [d.alternate]
-      : [...units[r.type]!.weapons, ...d.antiAir, d.secondary]
+  const guns = r.combat?.deployed && d.alternate ? [d.alternate] : profile.guns
   return guns.some((id) => {
     const gun = b.guns[id],
       meta = b.weapons[id]
@@ -535,13 +563,13 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
           !(
             meta.effect === 'psi-building' &&
             building(products[victim.type]!) &&
-            !tag(victim.type, 'psi-immune')
+            !target.tags.has('psi-immune')
           )))
     )
       return false
     if (meta.effect === 'tractor' && building(products[victim.type]!)) return false
     if (gun.mode !== 'control' && !gun.damage) return false
-    if (tag(r.type, 'wave') && d.secondary === id) return false
+    if (profile.tags.has('wave') && d.secondary === id) return false
     return (
       allowReposition ||
       !meta.minimum ||

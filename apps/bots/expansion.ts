@@ -1,4 +1,4 @@
-import { building, footprint, ring, siteClear } from '@ra2remake/engine/modules/tactics/api.js'
+import { footprint, ring, siteClear } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { distance, type Front } from './front.js'
@@ -39,7 +39,7 @@ function yardSite(f: Front, mcv: string, unit?: Row) {
   const movement = units[mcv]!.movement
   const from = unit ?? home
   const unsafe = groundFire(f)
-  const busy = new Set(f.blocked())
+  const busy = f.blocked().copy()
   if (unit && !f.h.fields.some((p) => distance(p, unit) === 0)) busy.delete(unit.y * b.width + unit.x)
   const anchors = f.my.filter((r) => products[r.type]!.anchor)
   for (const { at } of frontier(f, from, movement, unsafe)) {
@@ -70,17 +70,10 @@ function yardSite(f: Front, mcv: string, unit?: Row) {
 // bank partial loads before retreating (Chrono Miners return instantly).
 export function divertMiners(f: Front) {
   if (!f.enemies.length) return
-  const trucks = f.my.filter(
-    (r) =>
-      f.tag(r.type, 'miner') &&
-      !f.tag(r.type, 'worker') &&
-      !f.tag(r.type, 'slave-mine') &&
-      f.ready(r) &&
-      !f.assigned.has(r.id),
-  )
+  const trucks = f.mines.filter((r) => f.profile[r.type]!.miner && f.ready(r) && !f.assigned.has(r.id))
   if (!trucks.length) return
   const exposed = groundFire(f)
-  const depots = f.my.filter((r) => f.truckDepot(r.type) && f.ready(r)).map(f.center)
+  const depots = f.refineries.filter((r) => f.truckDepot(r.type) && f.ready(r)).map(f.center)
   const claimed = new Set<number>()
   for (const r of trucks) {
     const m = r.own!.status?.mission
@@ -189,11 +182,9 @@ export class Expansion {
   // Losing the original yard while a convoy is travelling changes its
   // mission. Restore construction on the nearest clear, sheltered plot.
   recover(f: Front) {
-    const cars = f.my.filter(
-      (r) => f.tag(r.type, 'mcv') && !f.my.some((y) => y.type === f.products[r.type]!.deploy),
-    )
+    const cars = f.mcvs.filter((r) => !f.types.has(f.products[r.type]!.deploy))
     if (!cars.length) return
-    const busy = new Set(f.blocked())
+    const busy = f.blocked().copy()
     const unsafe = groundFire(f)
     // Crowded starts and large ore fields can leave no nearby footprint.
     // Scan beyond the usual radius periodically, not on every decision.
@@ -237,21 +228,13 @@ export class Expansion {
     }
   }
   step(f: Front) {
-    const { my, tag, h, tick, units, products, ready, plan, find } = f
+    const { miners, refineries: depots, tag, h, tick, units, products, ready, plan, find } = f
     if (!f.count('yard')) return
-    const mcv = my.find((r) => tag(r.type, 'mcv') && !f.assigned.has(r.id))
+    const mcv = f.mcvs.find((r) => !f.assigned.has(r.id))
     if (mcv && ready(mcv)) this.drive(f, mcv)
     if (!f.has('factory') || f.threats.length) return
     const survey = tick >= this.survey
     if (!survey && h.queues.structure.length && h.queues.vehicle.length) return
-    const depots = my.filter((r) => tag(r.type, 'refinery'))
-    const miners = my.filter(
-      (r) =>
-        tag(r.type, 'miner') &&
-        !tag(r.type, 'worker') &&
-        !tag(r.type, 'slave-mine') &&
-        !building(products[r.type]!),
-    )
     const yuri = !miners.length && (h.faction === 'yuri' || f.count('slave-mine') > 0)
     if (yuri) {
       if (!survey) return
@@ -306,7 +289,7 @@ export class Expansion {
       !f.has('tech') ||
       h.low ||
       h.credits < 6000 ||
-      (my.filter((r) => f.provides(r.type, 'factory')).length < 2 && f.find('structure', 'factory')) ||
+      (f.factories < 2 && f.find('structure', 'factory')) ||
       miners.length < 2 ||
       f.armor.length < 3 ||
       f.count('yard') >= 2
@@ -315,7 +298,7 @@ export class Expansion {
     const type = find('vehicle', 'mcv')
     if (!type) {
       const depot = find('structure', 'depot')
-      if (depot && !my.some((r) => r.type === depot)) plan(depot)
+      if (depot && !f.types.has(depot)) plan(depot)
     } else if (!h.queues.vehicle.length && !f.queue.has('vehicle')) {
       if (yardSite(f, type)) plan(type)
       this.convoy = tick + 3600
