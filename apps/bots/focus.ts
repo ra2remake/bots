@@ -1,0 +1,130 @@
+import { CELL, nearest } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { distance, type Front } from './front.js'
+import { canFire } from './defense.js'
+
+const towers = new Set(['gtgcan', 'atesla', 'tesla', 'yapsyt', 'nabnkr'])
+const advanced = new Set(['sref', 'tele', 'ttnk', 'mgtk', 'apoc', 'mind', 'bfrt'])
+const heroes = new Set(['tany', 'boris', 'yuripr'])
+const antiInfantry = new Set(['ytnk', 'htk', 'flakt', 'snipe', 'virus'])
+const antiArmor = new Set(['shk', 'brute', 'tnkd'])
+
+function priority(f: Front, r: Row) {
+  const type = r.type
+  const d = f.products[type]!
+  if (
+    r.combat?.shield ||
+    r.combat?.phasing ||
+    r.combat?.lifted ||
+    r.combat?.landing ||
+    f.units[type]!.movement === 'air' ||
+    f.profile[type]!.worker
+  )
+    return 0
+  if (towers.has(type) || (f.tag(type, 'tankbunker') && r.combat?.passengers)) return 6
+  if (advanced.has(type)) return 5
+  if (heroes.has(type)) return 4
+  if (d.group === 'vehicle' && !f.tag(type, 'miner') && f.armed(r)) return 3
+  if (d.group === 'defense' && f.profile[type]!.range) return 2
+  return d.group === 'infantry' ? 1 : 0
+}
+
+// Count the guns already in range. Prefer overlapping fire on one wounded
+// target to chasing isolated stragglers of the same class.
+export function focusFire(f: Front) {
+  if (!f.enemies.length || !f.force.length) return
+  const targets: {
+    r: Row
+    tier: number
+    box: Front['products'][string]
+    support: number
+    committed: number
+    approaching: number
+  }[] = []
+  for (const r of f.enemies) {
+    const tier = priority(f, r)
+    if (tier)
+      targets.push({ r, tier, box: f.products[r.type]!, support: 0, committed: 0, approaching: 0 })
+  }
+  if (!targets.length) return
+  const line: { unit: Row; options: typeof targets }[] = []
+  for (const unit of f.force) {
+    const { type, id } = unit
+    const d = f.products[type]!
+    const state = unit.own!
+    if (
+      f.assigned.has(id) ||
+      d.group === 'naval' ||
+      f.units[type]!.movement === 'air' ||
+      state.status?.mission?.kind === 'enter' ||
+      state.fireAt != null ||
+      (!unit.combat?.deployed && d.alternate && (f.tag(type, 'basic') || f.tag(type, 'sentry'))) ||
+      (unit.combat?.deployed && f.tag(type, 'desolator'))
+    )
+      continue
+    const deployed = unit.combat?.deployed && d.alternate
+    const range = deployed ? f.b.guns[deployed]!.range / CELL : f.profile[type]!.range
+    if (!range) continue
+    // Stationary sentries and the home reserve may fire, but never chase.
+    const home = f.near(unit) && !unit.combat?.shield
+    const margin = deployed ? 0 : home ? 0.5 : d.group === 'vehicle' ? 3 : 2
+    const order = state.order
+    const preferred = antiInfantry.has(type)
+      ? 'infantry'
+      : antiArmor.has(type) || (deployed && f.tag(type, 'sentry'))
+        ? 'vehicle'
+        : undefined
+    const options: typeof targets = []
+    let top = 0
+    for (const t of targets) {
+      const tier = t.tier + (preferred === t.box.group ? 10 : 0)
+      if (tier < top) continue
+      // A moving target can cross the edge of the engagement radius
+      // several times while the turret is turning. Finish that approach.
+      const already = order.kind === 'attack' && order.target === t.r.id
+      const pressing = t.tier >= 5 && d.group === 'vehicle' && f.armor.length >= 3
+      const reach = range + margin + ((already || pressing) && !home && !deployed ? 1.5 : 0)
+      if (
+        Math.abs(t.r.x - unit.x) > reach + t.box.width ||
+        Math.abs(t.r.y - unit.y) > reach + t.box.height
+      )
+        continue
+      const gap = distance(unit, nearest(unit, t.r, t.box))
+      if (
+        gap > reach ** 2 ||
+        !canFire(f, unit, t.r) ||
+        (gap > range ** 2 && !f.connected(f.units[type]!.movement, unit, t.r))
+      )
+        continue
+      if (tier > top) {
+        options.length = 0
+        top = tier
+      }
+      options.push(t)
+    }
+    if (!options.length) continue
+    for (const t of options) {
+      if (distance(unit, nearest(unit, t.r, t.box)) <= range ** 2) t.support++
+      else t.approaching++
+      if (order.kind === 'attack' && order.target === t.r.id) t.committed++
+    }
+    line.push({ unit, options })
+  }
+  // Give a partial vote to the next row in a column. This keeps the
+  // first tank from picking a flank target the rest cannot reach.
+  const strength = (t: (typeof targets)[number]) =>
+    3 * Math.min(4, t.support) + Math.min(3, t.committed) * 2 + Math.min(3, t.approaching)
+  for (const { unit, options } of line) {
+    const best = options.sort(
+      (a, b) => strength(b) - strength(a) || a.r.hp - b.r.hp || a.r.id - b.r.id,
+    )[0]!
+    const aim = best.r
+    f.assigned.add(unit.id)
+    // Let a marching Mastermind defend itself. Chasing riflemen can
+    // overload it before it reaches the armoured column.
+    if (unit.type === 'mind' && best.tier === 1 && unit.own!.status?.mission?.kind === 'advance') continue
+    const order = unit.own!.order
+    if (order.kind !== 'attack' || order.target !== aim.id)
+      f.issue(unit, 'order:attack', { target: aim.id })
+  }
+}

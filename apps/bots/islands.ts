@@ -1,24 +1,81 @@
 import { ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
+import { passage } from './routes.js'
 
 type Landing = { site: Point; shore: Point; target: Row | undefined }
 
+// Allied orders and passenger identities are private. When carriers
+// with one passenger converge, reserve one landing for the nearer one.
+// A shared id tie-break keeps both from turning away.
+function alliedLandings(f: Front, boat: Row) {
+  const claimed = new Set<Point>()
+  for (const ally of f.teammates) {
+    if (
+      ally.combat?.passengers !== 1 ||
+      !(f.tag(ally.type, 'heavytransport') || f.tag(ally.type, 'airlift'))
+    )
+      continue
+    let best: Point | undefined,
+      gap = 24 ** 2
+    for (const p of f.b.sites) {
+      const d = f.products[p.type]!
+      const dist = distance(p, ally)
+      if (
+        d.group !== 'civilian' ||
+        !d.capturable ||
+        claimed.has(p) ||
+        dist >= gap ||
+        (ally.combat.moving && distance(p, ally.combat.moving) > dist)
+      )
+        continue
+      const target = f.rows.find((r) => r.type === p.type && r.x === p.x && r.y === p.y)
+      if (target?.owner || (!target && f.visible(p))) continue
+      gap = dist
+      best = p
+    }
+    if (best && (gap < distance(boat, best) || (gap === distance(boat, best) && ally.id < boat.id)))
+      claimed.add(best)
+  }
+  return claimed
+}
+
 // Only use published sites and the current observer's contacts. A bridge,
 // even a distant one, can make a nominal island reachable on foot.
-export function island(f: Front): Landing | undefined {
+export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): Landing | undefined {
   const { b, home, products, connected } = f
+  const route = passage(f, air ? 'air' : 'hover')
+  const order = boat?.own?.order
+  const from = boat?.combat?.passengers ? boat : home
+  const claimed = boat?.combat?.passengers && f.teammates.length ? alliedLandings(f, boat) : undefined
   let best: Landing | undefined,
     cost = Infinity
   for (const site of b.sites) {
     const d = products[site.type]!
-    if (!d.capturable || d.group !== 'civilian' || connected('foot', home, site)) continue
-    const score = distance(home, site) / (d.income ? 3 : d.special ? 2 : 1)
+    if (!d.capturable || d.group !== 'civilian' || claimed?.has(site) || connected('foot', home, site))
+      continue
+    // A busy landing cell or a newly revealed oil well must not send a
+    // loaded carrier back and forth between two islands.
+    const continuing =
+      boat?.combat?.passengers && order?.kind === 'move' && distance(order.destination, site) < 6 ** 2
+    const own = distance(home, site)
+    if (own > 80 ** 2 && f.starts.some((p) => distance(p, site) < 42 ** 2)) continue
+    // When an island changes hands mid-trip, prefer the next nearby
+    // landing over a second trip across the whole map.
+    // The original target may have fallen while unloading. Let a crew
+    // already on this island finish a nearby claim before sailing again.
+    const crew = landed.find((r) => distance(r, site) <= 16 ** 2 && connected('foot', r, site))
+    const score = crew
+      ? distance(crew, site) - 300
+      : continuing
+        ? -1
+        : (distance(from, site) + own * 0.25) / (d.income ? 3 : d.special ? 2 : 1)
     if (score >= cost) continue
     const target = f.rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
     if (
       target?.owner ||
       (!target && f.visible(site)) ||
-      f.enemies.some((e) => f.armed(e) && distance(site, e) < 10 ** 2)
+      f.enemies.some((e) => f.armed(e) && distance(site, e) < 10 ** 2) ||
+      f.teammates.some((r) => f.tag(r.type, 'engineer') && distance(r, site) < 6 ** 2)
     )
       continue
     const coast = [...ring(site, d.width, d.height)]
@@ -28,14 +85,16 @@ export function island(f: Front): Landing | undefined {
     const shore = coast
       .filter(
         (p) =>
+          !f.foundations().has(p.y * b.width + p.x) &&
           [...ring(p, 1, 1)].some(
             (q) =>
               (q.x < site.x || q.x >= site.x + d.width || q.y < site.y || q.y >= site.y + d.height) &&
               connected('foot', p, q),
           ) &&
-          (f.h.faction === 'allies' || connected('hover', home, p)),
+          (crew || air || connected('hover', home, p)),
       )
-      .sort((a, b) => distance(home, a) - distance(home, b))[0]
+      .sort((a, b) => distance(crew ?? home, a) - distance(crew ?? home, b))
+      .find((p) => (crew ? passage(f, 'foot')(crew, p, crew) : route(from, p, boat)))
     if (shore) {
       cost = score
       best = { site, shore, target }
@@ -46,46 +105,67 @@ export function island(f: Front): Landing | undefined {
 
 // The occupied transport and the engineer's entry mission are persistent
 // game state. Unloading gives the engineer a new id, so find him on shore.
-export function expedition(f: Front): boolean {
+export function expedition(f: Front, reserved?: number): boolean {
   const { my, h, tag, assigned, ready, connected } = f
-  if (!f.has('barracks') || !f.has('factory')) return false
+  if (!f.b.sites.length || !f.has('barracks') || !f.has('factory')) return false
+  const helicopter = (id: string) =>
+    tag(id, 'airlift') && tag(id, 'transport') && f.products[id]!.occupants > 0
+  const aircraft = f.choices.find(helicopter)
   const air =
-    !!f.find('vehicle', 'airlift') ||
-    my.some((r) => tag(r.type, 'airlift')) ||
+    !!aircraft ||
+    my.some((r) => helicopter(r.type)) ||
     (h.faction === 'allies' && !my.some((r) => tag(r.type, 'heavytransport')))
   const role = air ? 'airlift' : 'heavytransport'
   const boat = my.find(
     (r) =>
+      r.id !== reserved &&
       tag(r.type, role) &&
+      tag(r.type, 'transport') &&
       !assigned.has(r.id) &&
       (!r.combat?.passengers ||
-        (r.own?.status?.firstPassenger && tag(r.own.status.firstPassenger, 'engineer'))),
+        (r.combat.passengers === 1 &&
+          r.own?.status?.firstPassenger &&
+          tag(r.own.status.firstPassenger, 'engineer'))),
   )
-  if (!boat && (f.threats.length || h.credits < 1800)) return false
-  const task = island(f)
+  const engineers = my.filter((r) => tag(r.type, 'engineer') && ready(r) && !assigned.has(r.id))
+  const landed = engineers.filter((r) => !connected('foot', r, f.home))
+  const defer = !boat && (f.threats.length || h.credits < (h.harvested >= 4000 ? 900 : 1800))
+  if (defer && !landed.length) return false
+  const task = island(f, boat, air, landed)
   if (!task) return false
   const { shore, target } = task
-  const engineers = my.filter((r) => tag(r.type, 'engineer') && ready(r) && !assigned.has(r.id))
-  const ashore = engineers.find((r) => connected('foot', r, shore))
+  const ashore = landed.find((r) => connected('foot', r, shore))
   if (ashore) {
     assigned.add(ashore.id)
     const m = ashore.own!.status?.mission
-    if (target) {
+    const via = passage(f, 'foot')(ashore, shore, ashore)
+    if (!via) {
+      if (!f.idle(ashore)) f.issue(ashore, 'order:stop')
+    } else if (via !== shore) f.move(ashore, via)
+    else if (target) {
       if (m?.kind !== 'enter' || m.target !== target.id)
         f.issue(ashore, 'order:enter', { target: target.id })
     } else f.move(ashore, shore)
     return false
   }
   if (!boat) {
+    if (defer) return false
     if (!air && !my.some((r) => f.products[r.type]!.producers.includes('naval'))) return true
-    f.plan(f.find(air ? 'vehicle' : 'naval', role))
+    const type = air ? aircraft : f.find('naval', role)
+    f.plan(type)
+    if (type && h.credits >= 2400 && !my.some((r) => tag(r.type, 'engineer')))
+      f.plan(f.find('infantry', 'engineer'))
     return false
   }
   assigned.add(boat.id)
   if (!ready(boat)) return false
   if (boat.combat?.passengers) {
+    if (boat.own!.status?.mission?.kind === 'unload') return false
     if (distance(boat, shore) <= 2 && connected('foot', boat, shore)) f.issue(boat, 'order:unload')
-    else f.move(boat, shore)
+    else {
+      const via = passage(f, f.units[boat.type]!.movement)(boat, shore, boat)
+      if (via) f.move(boat, via)
+    }
     return false
   }
   const agent = engineers.find((r) => {
@@ -94,14 +174,71 @@ export function expedition(f: Front): boolean {
   })
   if (agent) assigned.add(agent.id)
   else if (!f.threats.length && h.credits > 500) f.plan(f.find('infantry', 'engineer'))
-  if (!connected('foot', boat, f.home) || !f.near(boat)) {
-    const at = [...ring(f.home, 1, 1, 6)].find(
-      (p) =>
-        connected('foot', p, f.home) &&
-        connected(f.units[boat.type]!.movement, boat, p) &&
-        !f.blocked().has(p.y * f.b.width + p.x),
-    )
-    if (at) f.move(boat, at)
-  } else if (agent && f.idle(agent)) f.issue(agent, 'order:enter', { target: boat.id })
+  if (!connected('foot', boat, f.home) || !f.near(boat)) returnHome(f, boat)
+  else if (agent && f.idle(agent)) f.issue(agent, 'order:enter', { target: boat.id })
   return false
+}
+
+function returnHome(f: Front, boat: Row) {
+  const route = passage(f, f.units[boat.type]!.movement)
+  const landing = passage(f, 'foot')
+  let cells = [...ring(f.home, 1, 1, 6)]
+  // Land behind the base when a column is approaching from the front.
+  if (f.threats.length) {
+    const safe = cells.map((p) => ({ p, d: Math.min(...f.threats.map((r) => distance(r, p))) }))
+    cells = safe.sort((a, b) => b.d - a.d).map((c) => c.p)
+  }
+  for (const p of cells) {
+    if (!f.connected('foot', p, f.home) || f.blocked().has(p.y * f.b.width + p.x)) continue
+    if (boat.combat?.passengers && !landing(p, p)) continue
+    const via = route(boat, p, boat)
+    if (!via) continue
+    if (!distance(boat, via) && !f.idle(boat)) f.issue(boat, 'order:stop')
+    else f.move(boat, via)
+    return
+  }
+  if (!f.idle(boat)) f.issue(boat, 'order:stop')
+}
+
+// Do not disembark in front of a pursuer. A returning helicopter must
+// cancel an outbound move before the engine accepts a landing in place.
+export function regroup(f: Front, r: Row) {
+  if (
+    distance(r, f.home) > 10 ** 2 ||
+    !f.connected('foot', r, f.home) ||
+    f.threats.some((e) => distance(r, e) < 13 ** 2) ||
+    !passage(f, 'foot')(r, r)
+  ) {
+    returnHome(f, r)
+    return false
+  }
+  if (r.own!.order.kind !== 'idle') {
+    f.issue(r, 'order:stop')
+    return false
+  }
+  return true
+}
+
+// A lost destination or late boarding must not leave a full transport
+// following a stale order across enemy territory. Keep repair IFVs intact.
+export function recallTransports(f: Front) {
+  for (const r of f.my) {
+    const passenger = r.own?.status?.firstPassenger
+    if (
+      !passenger ||
+      !f.tag(r.type, 'transport') ||
+      f.tag(r.type, 'open') ||
+      f.assigned.has(r.id) ||
+      !f.ready(r) ||
+      !(
+        passenger === 'tany' ||
+        passenger === 'terror' ||
+        (f.tag(passenger, 'engineer') && !f.tag(r.type, 'ifv'))
+      )
+    )
+      continue
+    f.assigned.add(r.id)
+    if (r.own!.status?.mission?.kind === 'unload') continue
+    if (regroup(f, r)) f.issue(r, 'order:unload')
+  }
 }

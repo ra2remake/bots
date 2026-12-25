@@ -3,6 +3,7 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import { building, CELL, partners, staticRegions } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Lane, Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { Bot } from '../bot.js'
+import { validMatchup } from './front.js'
 import type { BotSeat, Briefing } from '../bot.js'
 
 const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
@@ -311,6 +312,7 @@ export class Marshal {
       for (const victim of enemy) {
         if (
           victim.combat?.shield ||
+          !validMatchup(this.b, r, victim) ||
           victim.combat?.lifted ||
           victim.combat?.landing ||
           (units[victim.type]!.movement === 'air' && !victim.combat?.parked)

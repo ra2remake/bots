@@ -4,6 +4,7 @@ import { check, integer, record } from '@ra2remake/engine/packages/contracts/dat
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { Bot } from '../bot.js'
+import { airReach, validMatchup } from './front.js'
 import type { BotSeat, Briefing } from '../bot.js'
 
 // Work exclusively from this seat's contacts. Expanded foundations are
@@ -311,6 +312,7 @@ export class Vanguard {
       )
       for (const item of near(r, reach)) {
         const { target, t, v, air } = item
+        if (!validMatchup(this.b, r, target)) continue
         if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !target.combat?.surfaced)
           continue
         const dx = Math.max(0, target.x - r.x, r.x - item.right)
@@ -322,6 +324,7 @@ export class Vanguard {
         if (!id || !(air ? weapons[id]?.air : weapons[id]?.ground)) continue
         const gun = guns[id]!,
           meta = weapons[id]!
+        if (air && !airReach(this.b, r, target, gun.range)) continue
         if (
           gun.mode === 'control' &&
           (r.combat?.controlled ||
@@ -331,6 +334,10 @@ export class Vanguard {
         )
           continue
         const range = gun.range / CELL
+        // A damaged Mastermind cannot afford to leave the column for a
+        // stray rifleman outside its control radius.
+        if (r.type === 'mind' && r.hp * 2 < r.maxHp && t.group === 'infantry' && distance > range)
+          continue
         // A sentry can use its deployed launcher only after the aircraft
         // enters range. It cannot chase a plane with the portable rifle.
         if (gi && air && distance > range && !weapons[u.weapons[0]!]?.air) continue

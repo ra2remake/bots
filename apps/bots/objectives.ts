@@ -9,6 +9,13 @@ export function objectives(f: Front) {
   const { enemies, home, units, profile, armedEnemies } = f
   const sites = enemies.filter((r) => profile[r.type]!.priority)
   if (!sites.length) return []
+  const support = f.teammates.filter(
+    (r) =>
+      f.products[r.type]!.group === 'vehicle' &&
+      f.armed(r) &&
+      units[r.type]!.movement !== 'air' &&
+      !f.tag(r.type, 'miner'),
+  )
   // Index defenders by the nine-row bands they can threaten. Preserve
   // observation order for identical floating-point sums and target ties.
   const bands: { x: number; y: number; weight: number }[][] = []
@@ -23,12 +30,56 @@ export function objectives(f: Front) {
     let guard = 0
     for (const defender of bands[Math.floor(r.y / 9)] ?? [])
       if (distance(r, defender) < 9 ** 2) guard += defender.weight
-    return Math.sqrt(distance(r, home)) + guard - importance + (r.hp / r.maxHp) * 10
+    // Prefer the front where a partner already has a column in contact.
+    let help = 0
+    for (const u of support) if (distance(u, r) < 18 ** 2) help++
+    return (
+      Math.sqrt(distance(r, home)) +
+      guard -
+      importance +
+      (r.hp / r.maxHp) * 10 -
+      (help >= 2 ? Math.min(24, help * 5) : 0)
+    )
   }
   const targets = sites.map((r) => ({ r, cost: cost(r) })).sort((a, b) => a.cost - b.cost)
   const first = targets[0]?.r
   if (first) f.objective = f.center(first)
   return targets.map((t) => t.r)
+}
+
+// Use only visible contacts. Move a small reserve to the partner's line,
+// leaving two vehicles at home. Never recall an offensive wave to do so.
+export function reinforce(f: Front, wave: ReadonlySet<number>) {
+  if (!f.teammates.length || f.threats.length || f.armor.length < 3) return
+  const posts = f.teammates.filter(
+    (r) => (f.profile[r.type]!.yard || f.profile[r.type]!.factory) && distance(r, f.home) <= 58 ** 2,
+  )
+  if (!posts.length) return
+  const attackers = f.armedEnemies.filter(
+    (e) =>
+      f.units[e.type]!.movement !== 'air' &&
+      f.profile[e.type]!.combatant &&
+      !f.products[e.type]!.marine &&
+      posts.some((p) => distance(e, p) <= 12 ** 2),
+  )
+  if (attackers.length < 2) return
+  const reserve = f.armor.filter(
+    (r) => !wave.has(r.id) && !r.combat?.deployed && r.hp * 2 >= r.maxHp && f.near(r),
+  )
+  const target = attackers.sort((a, b) => distance(a, f.home) - distance(b, f.home))[0]!
+  const squad = reserve
+    .filter(
+      (r) =>
+        !f.assigned.has(r.id) &&
+        canFire(f, r, target) &&
+        f.connected(f.units[r.type]!.movement, r, target),
+    )
+    .sort((a, b) => distance(a, target) - distance(b, target))
+  for (const r of squad.slice(0, Math.max(0, Math.min(reserve.length - 2, 3)))) {
+    const m = r.own!.status?.mission
+    if (m?.kind === 'advance' && distance(m.target, target) <= 6 ** 2) f.assigned.add(r.id)
+    else f.move(r, target, true)
+  }
 }
 
 export function protectMines(f: Front) {

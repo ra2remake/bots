@@ -16,14 +16,15 @@ import {
   rocketeers,
 } from './defense.js'
 import { rallyInfantry, heroes, reactors } from './missions.js'
-import { expedition } from './islands.js'
+import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
-import { objectives, search, harass, protectMines } from './objectives.js'
+import { focusFire } from './focus.js'
+import { objectives, search, harass, protectMines, reinforce } from './objectives.js'
 import { RaidPlanner } from './raid.js'
 import { abilities } from './abilities.js'
 import { Recon } from './recon.js'
 import { diversify } from './technology.js'
-import { industry, produce } from './production.js'
+import { industry, produce, research } from './production.js'
 import { site } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
@@ -115,8 +116,11 @@ export class Campaign {
       this.yr &&
       ((h.faction === 'allies' && tick < 12000 && f.count('tank') < 4) ||
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
-    const ferry = !rescue && expedition(f)
+    const researching = !rescue && this.yr && research(f)
+    const ferry = !rescue && expedition(f, this.raid.carrier)
     const request = rescue ? {} : this.raid.step(f, holdVehicles)
+    if (!rescue) recallTransports(f)
+    if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
     service(f, rescue)
     if (!rescue) {
       industry(f)
@@ -128,7 +132,7 @@ export class Campaign {
     if (!rescue) reactors(f, tryEntry)
     this.recon.step(f, oil, repair, rescue, tryEntry)
     if (!rescue)
-      produce(f, this.yr, oil, this.airUntil > tick, request, ferry, (type) => {
+      produce(f, this.yr, researching, oil, this.airUntil > tick, request, ferry, (type) => {
         if (tick < this.checkCoast) return false
         if (site(f, type, true)) return true
         this.checkCoast = tick + 600
@@ -141,7 +145,15 @@ export class Campaign {
     for (const r of my) {
       const d = products[r.type]!,
         state = r.own!.status
-      if (!rescue && d.repairable && !state?.repairing && r.hp * 4 < r.maxHp * 3 && h.credits > 300)
+      if (
+        !rescue &&
+        d.repairable &&
+        !state?.repairing &&
+        !r.combat?.construction &&
+        !f.assigned.has(r.id) &&
+        r.hp * 4 < r.maxHp * 3 &&
+        h.credits > 300
+      )
         send('order:repair', { entity: r.id })
       if (
         tag(r.type, 'miner') &&
@@ -157,23 +169,25 @@ export class Campaign {
     crush(f)
     heroes(f, targets)
     intercept(f)
-    respond(f, this.chasing)
     loadCrews(f, tryEntry)
+    focusFire(f)
+    respond(f, this.chasing)
     if (h.faction === 'allies') garrison(f)
     defend(f)
     const landing = abilities(f)
     fleet(f, targets)
     rocketeers(f)
     protectMines(f)
+    reinforce(f, this.wave)
     if (
       !this.yr ||
       h.faction === 'yuri' ||
       (h.faction === 'soviet' && f.count('tank') >= (tick < 14000 ? 7 : 6))
     )
       harass(f, this.wave)
-    this.march(f, targets)
-    // Do not recall a Chronosphere party to muster at the home yard.
+    // Keep both a Chronosphere landing and a shielded attack on the front.
     if (landing) for (const id of landing) this.wave.add(id)
+    this.march(f, targets)
     this.assigned.clear()
     for (const id of f.assigned) this.assigned.add(id)
   }
@@ -231,12 +245,17 @@ export class Campaign {
         !assigned.has(r.id) &&
         (!land ? units[r.type]!.movement === 'air' || products[r.type]!.group === 'naval' : true),
     )
-    const muster = this.yr && (allies || soviet) && land && !!f.count('yard')
+    const muster =
+      (allies || (this.yr && soviet)) &&
+      land &&
+      (!!f.count('yard') || (f.factories > 0 && (f.miners.length > 0 || h.fundsPerPeriod > 0)))
     // Count a fresh, local fighting group. A scout car, an empty Fortress, and
     // survivors of a previous wave cannot launch the next pair of Grizzlies.
     if (muster) for (const r of armor) if (urgent && f.near(r)) this.wave.delete(r.id)
+    const lineTank = (r: Row) =>
+      tag(r.type, 'tank') || r.type === 'mgtk' || r.type === 'apoc' || r.type === 'ttnk'
     const largeGroup =
-      available.filter((r) => tag(r.type, 'tank') && !this.wave.has(r.id) && distance(r, home) <= 28 ** 2)
+      available.filter((r) => lineTank(r) && !this.wave.has(r.id) && distance(r, home) <= 28 ** 2)
         .length >= 8
     const reserve = muster
       ? available.filter(
@@ -251,7 +270,7 @@ export class Campaign {
       (r) =>
         products[r.type]!.group === 'vehicle' &&
         r.hp * 2 >= r.maxHp &&
-        (tag(r.type, 'tank') ||
+        (lineTank(r) ||
           tag(r.type, 'artillery') ||
           (tag(r.type, 'open') && (r.combat?.passengers ?? 0) >= 2)),
     )
@@ -272,10 +291,21 @@ export class Campaign {
       !f.count('yard') ||
       (!!targets.length && tick > 14000 && !f.armedEnemies.some((r) => !f.profile[r.type]!.worker))
     const broke = tick > 16000 && !h.queues.vehicle.length && h.credits < 300
-    const rhinos = line.filter((r) => tag(r.type, 'tank')).length
-    const ready = allies
-      ? line.length >= (line.some((r) => tag(r.type, 'open')) ? 4 : 5)
-      : rhinos >= (style === 'vanguard' ? 4 : 5)
+    const rhinos = line.filter(lineTank).length
+    // An early high-tech group with two front-line tanks can exploit
+    // its lead while the enemy is still assembling the first column.
+    const spearhead =
+      this.yr &&
+      f.starts.length > 1 &&
+      tick < 15000 &&
+      line.length >= 4 &&
+      rhinos >= 2 &&
+      line.some((r) => ['mgtk', 'sref', 'apoc', 'ttnk'].includes(r.type))
+    const ready =
+      spearhead ||
+      (allies
+        ? line.length >= (line.some((r) => tag(r.type, 'open')) ? 4 : 5)
+        : rhinos >= (style === 'vanguard' ? 4 : 5))
     const researching = h.queues.structure.some((job) => f.provides(job.type, 'tech'))
     const waitForTech =
       this.yr &&
@@ -300,7 +330,9 @@ export class Campaign {
       (!muster || !groundThreats.length || line.length >= 8)
     ) {
       this.nextWave = tick + 600
-      let hold = allies && !finish && land ? 3 : 0
+      // Keep a small picket against a third party's engineers and infantry.
+      const multiFront = !this.yr && f.starts.length >= 3 && !f.teammates.length
+      let hold = (allies || multiFront) && !finish && land ? 3 : 0
       for (const r of reserve) {
         if (muster && allies && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) continue
         if (hold && tag(r.type, 'basic') && f.near(r)) {
@@ -404,9 +436,44 @@ export class Campaign {
         f.move(r, at, true)
       }
     }
-    for (const r of my) {
-      if (products[r.type]!.group !== 'aircraft' || !f.ready(r) || !f.idle(r) || !r.own!.status?.ammo)
-        continue
+    const flight = my.filter(
+      (r) =>
+        products[r.type]!.group === 'aircraft' &&
+        f.ready(r) &&
+        f.idle(r) &&
+        r.own!.status?.ammo &&
+        !assigned.has(r.id),
+    )
+    if (!flight.length) return
+    // Count loaded, idle aircraft, not occupied pads. Intercept siege
+    // weapons immediately, otherwise launch a full flight at one target.
+    const cover = enemies.filter((e) => !e.combat?.disabled && tag(e.type, 'antiair'))
+    const exposed = (p: Row) =>
+      !p.combat?.shield && !p.combat?.c4 && !cover.some((e) => distance(e, p) < 12 ** 2)
+    // Captured oil derricks are minor sites for the army but cost-effective air targets.
+    const industry = enemies
+      .filter(
+        (p) =>
+          (f.profile[p.type]!.refinery || f.profile[p.type]!.factory || products[p.type]!.income) &&
+          exposed(p),
+      )
+      .sort((a, b) => a.hp - b.hp || distance(a, home) - distance(b, home))
+    // With no ground approach a lone anti-air emplacement can otherwise
+    // hold off a whole airfield. Clear it as a wing before raiding industry.
+    const wing = flight.slice(0, 4)
+    const aim = (p: Row) => wing.every((r) => canFire(f, r, p))
+    const strike =
+      wing.length === 4 &&
+      ([...industry, ...targets.filter(exposed)].find(aim) ??
+        (!land &&
+          cover.find(
+            (e) =>
+              building(products[e.type]!) &&
+              !e.combat?.shield &&
+              aim(e) &&
+              !cover.some((other) => other !== e && distance(other, e) < 12 ** 2),
+          )))
+    for (const [i, r] of flight.entries()) {
       const fleetTarget =
         f.siegeFleet.find((e) => canFire(f, r, e)) ??
         (!land &&
@@ -419,12 +486,8 @@ export class Campaign {
           distance(e, home) < 40 ** 2 &&
           canFire(f, r, e),
       )
-      const sortie = land && allies
-      const exposed =
-        sortie &&
-        h.aircraft >= 3 &&
-        targets.find((p) => !enemies.some((e) => tag(e.type, 'antiair') && distance(e, p) < 15 ** 2))
-      const target = launcher || fleetTarget || (sortie ? exposed : threats[0] || targets[0])
+      const sortie = allies && h.pads >= 4 && (land || industry.length > 0 || !!strike)
+      const target = launcher || fleetTarget || (sortie ? i < 4 && strike : threats[0] || targets[0])
       if (sortie && !target) continue
       if (target && canFire(f, r, target)) f.issue(r, 'order:attack', { target: target.id })
       else if (tick % 300 === 0) f.move(r, objective, true)

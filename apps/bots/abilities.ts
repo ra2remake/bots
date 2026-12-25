@@ -1,5 +1,5 @@
 import { placementMask } from '@ra2remake/engine/apps/briefing.js'
-import { CELL, building, ring } from '@ra2remake/engine/modules/tactics/api.js'
+import { CELL, building, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
@@ -34,8 +34,9 @@ function formation(f: Front, range: number, teleport: boolean) {
       !r.combat?.shield &&
       !r.combat?.phasing &&
       !r.own?.controllers &&
-      (!teleport || (f.idle(r) && !r.combat?.moving)) &&
-      !f.assigned.has(r.id) &&
+      (!teleport || (f.idle(r) && !r.combat?.moving && !f.assigned.has(r.id))) &&
+      r.own?.status?.mission?.kind !== 'service' &&
+      r.own?.status?.mission?.kind !== 'enter' &&
       !f.tag(r.type, 'suicide') &&
       (!f.tag(r.type, 'transport') || (f.tag(r.type, 'open') && !!r.combat?.passengers)),
   )
@@ -46,19 +47,36 @@ function formation(f: Front, range: number, teleport: boolean) {
       (!teleport || (f.units[p.type]!.movement !== 'air' && !p.combat?.lifted)),
   )
   const eligible = new Set(candidates)
-  let best: { origin: Point; group: Row[] } | undefined,
+  const sites = teleport ? [] : f.enemies.filter((r) => building(f.products[r.type]!))
+  let best: { origin: Point; group: Row[]; forward: boolean } | undefined,
     score = 0
   for (const r of candidates) {
-    if (!teleport && !f.enemies.some((e) => distance(e, r) <= 16 ** 2 && f.armed(e))) continue
+    // A marching tank already belongs to the attack planner. Shield it
+    // just before contact without cancelling or duplicating its orders.
+    const forward =
+      !teleport &&
+      distance(f.home, r) >= 18 ** 2 &&
+      (sites.some((e) => distance(e, r) <= 18 ** 2) ||
+        f.armedEnemies.some((e) => distance(e, r) <= 12 ** 2))
+    if (
+      !teleport &&
+      !forward &&
+      (f.threats.length < 2 || !f.threats.some((e) => f.armed(e) && distance(e, r) <= 10 ** 2))
+    )
+      continue
     for (const origin of [{ x: r.x, y: r.y }, ...ring(r, 1, 1)]) {
       const tile = f.b.tiles[origin.y]?.[origin.x]
       if (!tile) continue
       const affected = mobile.filter((p) => inside(origin, p, range))
-      if (affected.some((p) => !eligible.has(p))) continue
-      const value = affected.reduce((sum, p) => sum + f.units[p.type]!.cost + 600, 0)
+      if (!affected.length || affected.some((p) => !eligible.has(p))) continue
+      if (!teleport) {
+        if (sites.some((e) => inside(origin, nearest(origin, e, f.products[e.type]!), range))) continue
+        if (affected.length < 2 && (!forward || !sites.some((e) => distance(r, e) <= 10 ** 2))) continue
+      }
+      const value = affected.reduce((sum, p) => sum + f.units[p.type]!.cost + 600, forward ? 12000 : 0)
       if (value > score) {
         score = value
-        best = { origin, group: affected }
+        best = { origin, group: affected, forward }
       }
     }
   }
@@ -151,6 +169,7 @@ export function abilities(f: Front) {
       const { origin } = group
       if (!teleport) {
         cast(origin)
+        if (group.forward) for (const u of group.group) deployed.push(u.id)
         continue
       }
       if (group.group.length < 2 && !group.group.some((unit) => unit.combat?.passengers)) {

@@ -2,6 +2,7 @@ import { footprint, neighbors, partners, ring } from '@ra2remake/engine/modules/
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { distance, type Front, type TryEntry } from './front.js'
+import { passage } from './routes.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point }
 type Assignment = { site: number; until: number }
@@ -183,6 +184,7 @@ export class Recon {
     if (origin !== this.origin) this.sites = undefined
     this.origin = origin
     const sites = (this.sites ??= survey(f))
+    const route = passage(f, 'foot')
     const key = (p: Point) => p.y * b.width + p.x
     const contacts = new Map(rows.filter((r) => products[r.type]!.capturable).map((r) => [key(r), r]))
     const available: Site[] = []
@@ -206,6 +208,7 @@ export class Recon {
       if (site.score > (oil ? 85 : tick < 9000 ? 25 : 55)) continue
       const danger = enemies.some((r) => f.armed(r) && distance(site, r) < 11 ** 2 && r !== target)
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
+      if (!route(home, site.approach)) continue
       if (target && !target.owner && breach(f, site, reserve)) {
         for (const [id, a] of this.tasks)
           if (a.site === site.key) {
@@ -223,14 +226,55 @@ export class Recon {
       available.push(site)
     }
     const engineers = my.filter((r) => tag(r.type, 'engineer'))
+    // Reserve one nearby site per allied engineer on approach. Allied
+    // orders are private, so use only visible positions and motion.
+    const partner = new Map<number, Row>()
+    if (available.length)
+      for (const ally of f.teammates) {
+        if (!tag(ally.type, 'engineer')) continue
+        const at = ally.combat?.moving ?? ally
+        const closest = available
+          .filter(
+            (s) =>
+              !used.has(s.key) &&
+              distance(ally, s) < (at === ally ? 4 : 10) ** 2 &&
+              distance(at, s) <= distance(ally, s),
+          )
+          .sort((a, b) => distance(at, a) - distance(at, b))[0]
+        if (closest) {
+          used.add(closest.key)
+          partner.set(closest.key, ally)
+        }
+      }
     for (const [id, a] of this.tasks) {
       const r = engineers.find((u) => u.id === id)
-      if (!r || tick > a.until || !available.some((s) => s.key === a.site)) {
-        if (!this.surveyed.has(a.site)) this.avoid.set(a.site, tick + 2400)
+      const site = available.find((s) => s.key === a.site)
+      const ally = partner.get(a.site)
+      // For simultaneous approaches use a stable tie break so that
+      // both allies never yield the same site to one another.
+      const yieldSite =
+        site &&
+        r &&
+        ally &&
+        (distance(ally, site) < distance(r, site) ||
+          (distance(ally, site) === distance(r, site) && ally.id < r.id))
+      const reassigned = f.assigned.has(id)
+      if (!r || tick > a.until || !site || yieldSite || reassigned) {
+        // Dropping the assignment alone leaves the engine walking into
+        // the newly spotted defenders. Revoke only this mission.
+        const mission = r?.own?.status?.mission
+        if (
+          r &&
+          ready(r) &&
+          !reassigned &&
+          ((mission?.kind === 'enter' && mission.target === contacts.get(a.site)?.id) ||
+            (!mission && r.own!.order.kind === 'move'))
+        )
+          issue(r, 'order:stop')
+        if (!this.surveyed.has(a.site) && !yieldSite && !reassigned) this.avoid.set(a.site, tick + 2400)
         this.tasks.delete(id)
       } else used.add(a.site)
     }
-    const spare: Row[] = []
     for (const r of engineers) {
       if (!ready(r) || f.assigned.has(r.id)) continue
       const mission = r.own!.status?.mission
@@ -239,10 +283,7 @@ export class Recon {
       const site = prior
         ? available.find((p) => p.key === prior.site)
         : available.find((p) => !used.has(p.key) && f.connected('foot', r, p.approach))
-      if (!site) {
-        spare.push(r)
-        continue
-      }
+      if (!site) continue
       if (!prior)
         this.tasks.set(r.id, {
           site: site.key,
@@ -251,6 +292,17 @@ export class Recon {
       used.add(site.key)
       f.assigned.add(r.id)
       const target = contacts.get(site.key)
+      const via = route(r, site.approach, r)
+      if (!via) {
+        this.tasks.delete(r.id)
+        this.avoid.set(site.key, tick + 1200)
+        if (!f.idle(r)) issue(r, 'order:stop')
+        continue
+      }
+      if (via !== site.approach) {
+        move(r, via)
+        continue
+      }
       if (target && mission?.kind === 'enter' && mission.target === target.id) continue
       if (f.idle(r) && !tryEntry(r, site.key)) {
         this.tasks.delete(r.id)
@@ -261,6 +313,11 @@ export class Recon {
       else move(r, site.approach)
     }
     const want = available.find((s) => !used.has(s.key))
+    const localOil =
+      want && products[want.type]!.income && distance(want, home) < 33 ** 2 && h.credits > 3200
+    // A stranded landing party cannot claim a mainland site. Only count
+    // engineers with a land route when budgeting the next crew.
+    const localCrew = engineers.filter((r) => f.connected('foot', r, home)).length
     // A second expedition can wait until the first defensive screen is up.
     const screen = h.faction === 'soviet' ? 10 : 4
     const reserveForMiner = !oil && !f.has('proc') && h.credits < 3500
@@ -268,11 +325,11 @@ export class Recon {
       !!want &&
       !reserveForMiner &&
       (oil ||
+        localOil ||
         tick > 7500 ||
-        (engineers.length === 0 && this.nextScout === 0 && !!products[want.type]!.income) ||
+        (!localCrew && this.nextScout === 0 && !!products[want.type]!.income) ||
         f.force.length >= screen) &&
-      !spare.length &&
-      engineers.length < (oil ? 3 : tick < 7800 ? 1 : 2) &&
+      localCrew < (oil ? 3 : tick < 7800 && !localOil ? 1 : 2) &&
       (oil || (h.credits > 1700 && (!f.threats.length || !!products[want.type]!.income)))
     const scout = find('infantry', 'scout')
     const dogs = my.filter((r) => tag(r.type, 'scout'))
@@ -344,9 +401,33 @@ export class Recon {
         move(runner, priority)
       else this.runner = 0
     } else this.runner = 0
+    // A dog cannot bite the vehicle. Get to the exposed side of the yard
+    // while the transport is approaching, before an engineer steps out.
+    const incoming =
+      !danger &&
+      dogs.length &&
+      f.threats.find(
+        (r) => f.profile[r.type]!.carrier && r.combat?.passengers && distance(home, r) <= 15 ** 2,
+      )
+    if (incoming) {
+      const yard = my.find((r) => f.profile[r.type]!.yard && distance(f.center(r), home) < 4)
+      const dog = dogs
+        .filter((r) => near(r) && ready(r) && r.own?.order.kind !== 'attack')
+        .sort((a, b) => distance(a, incoming) - distance(b, incoming))[0]
+      if (yard && dog) {
+        const d = products[yard.type]!
+        const at = [...ring(yard, d.width, d.height)]
+          .sort((a, b) => distance(a, incoming) - distance(b, incoming))
+          .find(
+            (p) =>
+              !distance(p, dog) || (!f.blocked().has(p.y * b.width + p.x) && f.connected('foot', dog, p)),
+          )
+        if (at) move(dog, at)
+      }
+    }
     // Keep a detector near production when a second dog is available.
     for (const [i, dog] of dogs.entries()) {
-      if (!ready(dog)) continue
+      if (!ready(dog) || f.assigned.has(dog.id)) continue
       f.assigned.add(dog.id)
       if (danger && near(dog)) {
         const order = dog.own!.order

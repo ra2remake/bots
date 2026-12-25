@@ -16,6 +16,7 @@ import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import type { Info, Row, Signal, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
 import { site } from './bots/construction.js'
+import { passage } from './bots/routes.js'
 import { emergencySale, oilRecovery } from './bots/economy.js'
 import { occupied } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '@ra2remake/engine/apps/briefing.js'
@@ -135,7 +136,8 @@ export class Bot {
   private readonly visited = new Set<number>()
   private readonly gaps = new Set<number>()
   private damage?: { report: NonNullable<Info['economy']>['bridgeDamage']; broken: number[] }
-  private repair: { crew: number; group: number } | undefined
+  private repair: { crew: number; group: number; approaching?: boolean } | undefined
+  private repairAfter = 0
   // Derive lost routes solely from this seat's visible deck sections.
   // Finishing a repair can take the engineer out of sight of the break.
   // Try the route again until a visible gap contradicts that prediction.
@@ -153,12 +155,19 @@ export class Bot {
       this.gaps.clear()
       this.repair = undefined
     }
+    if (this.repair?.approaching && !my.some((r) => r.id === this.repair!.crew)) {
+      this.repairAfter = this.last + 1800
+      this.repair = undefined
+    }
     if (
       this.repair &&
+      !this.repair.approaching &&
       !my.some((r) => r.id === this.repair!.crew && r.own?.status?.mission?.kind === 'enter')
     ) {
       for (const k of this.gaps)
         if (bridges[k]!.group === this.repair.group) {
+          if (this.campaign && (h.bridgeDamage[k] ?? 0) >= bridgeStrength)
+            this.repairAfter = this.last + 1800
           this.gaps.delete(k)
           dirty = true
         }
@@ -248,6 +257,7 @@ export class Bot {
       visited: [...this.visited],
       gaps: [...this.gaps],
       repair: this.repair ? { ...this.repair } : null,
+      repairAfter: this.repairAfter,
     }
   }
   restore(data: Json): void {
@@ -294,9 +304,19 @@ export class Bot {
     }
     for (const k of this.gaps) check(this.b.bridges[k], 'INVALID_BOT_BRIDGE')
     const r = data.repair
-    check(r === null || record(r), 'INVALID_BOT_REPAIR')
+    this.repairAfter = integer(data.repairAfter ?? 0, 'repairAfter')
+    check(
+      r === null || (record(r) && (r.approaching === undefined || typeof r.approaching === 'boolean')),
+      'INVALID_BOT_REPAIR',
+    )
     this.repair =
-      r === null ? undefined : { crew: integer(r.crew, 'crew', 1), group: integer(r.group, 'bridge') }
+      r === null
+        ? undefined
+        : {
+            crew: integer(r.crew, 'crew', 1),
+            group: integer(r.group, 'bridge'),
+            ...(r.approaching ? { approaching: true } : {}),
+          }
     this.zones.clear()
   }
   step(tick: number) {
@@ -475,7 +495,7 @@ export class Bot {
       if (!head || head.work < products[head.type]!.time * 1000) continue
       const at = site(field, head.type, !!this.campaign, this.tried)
       if (at) {
-        this.tried.add(head.type + ':' + (at.y * b.width + at.x))
+        if (!role(head.type, 'wall')) this.tried.add(head.type + ':' + (at.y * b.width + at.x))
         // A defense and a structure may finish in the same step.
         if (this.campaign)
           for (const p of footprint(at, products[head.type]!)) {
@@ -551,7 +571,7 @@ export class Bot {
         const cash = h.credits + refund + (job(lane)?.type === rescue ? job(lane)!.paid : 0)
         const sale = emergencySale(field, extractor, !miners.length, cash)
         if (sale) {
-          send('order:sell', { entity: sale.asset.id })
+          field.issue(sale.asset, 'order:sell')
           this.savings = 0
           if (sale.replan) return
         }
@@ -587,7 +607,14 @@ export class Bot {
       queue('structure', next)
     }
     const threats = enemy.filter((t) => dist(t, home) < 225)
-    const engineer = my.find((r) => role(r.type, 'engineer'))
+    const repairing = this.repair && my.find((r) => r.id === this.repair!.crew)
+    const engineer =
+      repairing ??
+      my.find(
+        (r) =>
+          role(r.type, 'engineer') &&
+          (!this.campaign || (field.near(r) && field.idle(r) && field.ready(r))),
+      )
     const crew = select('infantry', (id) => role(id, 'engineer'))
     const key = (p: Point) => p.x + p.y * b.width
     const sites = b.sites.filter(
@@ -598,23 +625,62 @@ export class Bot {
       bridgeGroup: number | undefined,
       contact: Row | undefined,
       best = Infinity
-    if (!rescue && !this.repair && this.gaps.size && (engineer || crew)) {
+    const route = this.campaign && this.gaps.size ? passage(field, foot) : undefined
+    // Bridge repairs are separate from neutral captures. Recheck a live
+    // entry when an enemy column arrives along the previously clear road.
+    const mission = repairing?.own?.status?.mission
+    if (repairing && route && mission?.kind === 'enter') {
+      field.assigned.add(repairing.id)
+      const hut = rows.find((r) => r.id === mission.target)
+      if (hut) {
+        const box = products[hut.type]!
+        const open = [...ring(hut, box.width, box.height)].some((p) => route(repairing, p) === p)
+        if (!open) {
+          field.issue(repairing, 'order:stop')
+          this.repair = undefined
+          this.repairAfter = tick + 1800
+        }
+      }
+    }
+    const sendCrew =
+      !this.campaign ||
+      (tick >= this.repairAfter &&
+        field.threats.length < 2 &&
+        (engineer ||
+          (h.credits >= 800 &&
+            field.count('yard') &&
+            !my.some((r) => role(r.type, 'engineer') && r.own!.status?.mission?.kind === 'exit'))))
+    if (
+      !rescue &&
+      (!this.repair || this.repair.approaching) &&
+      sendCrew &&
+      this.gaps.size &&
+      (engineer || crew)
+    ) {
       const groups = new Set([...this.gaps].map((k) => b.bridges[k]!.group))
       const from = engineer ?? home
       for (const hut of b.repairHuts) {
         if (hut.group === undefined || !groups.has(hut.group)) continue
+        if (this.repair && this.repair.group !== hut.group) continue
         const actual = rows.find((r) => r.x === hut.x && r.y === hut.y && r.type === hut.type)
         if (!actual && (mask.has(key(hut)) || (h.satellite && !h.blind.includes(key(hut))))) continue
         const box = products[hut.type]!
         for (const at of ring(hut, box.width, box.height)) {
           const d = dist(at, from)
           if (d >= best || (!island && d > 24 ** 2) || !this.connected(foot, from, at)) continue
-          destination = at
-          contact = actual
+          const via = route ? route(from, at, engineer) : at
+          if (!via) continue
+          destination = via
+          contact = via === at ? actual : undefined
           bridgeGroup = hut.group
           best = d
         }
       }
+    }
+    if (this.repair?.approaching && !destination) {
+      if (repairing && !field.idle(repairing)) field.issue(repairing, 'order:stop')
+      this.repair = undefined
+      this.repairAfter = tick + 1800
     }
     for (const site of !this.campaign && bridgeGroup === undefined ? sites : []) {
       const actual = rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
@@ -638,6 +704,9 @@ export class Bot {
       if (contact) {
         send('order:enter', { entity: engineer.id, target: contact.id })
         if (bridgeGroup !== undefined) this.repair = { crew: engineer.id, group: bridgeGroup }
+      } else if (bridgeGroup !== undefined && this.campaign) {
+        this.repair = { crew: engineer.id, group: bridgeGroup, approaching: true }
+        field.move(engineer, destination)
       } else if (engineer.own?.order.kind === 'idle')
         send('order:move', { entity: engineer.id, x: destination.x, y: destination.y })
     }

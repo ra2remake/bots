@@ -1,83 +1,339 @@
-import { building, ring } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, ring, type Row, type Point } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { distance, type Front } from './front.js'
 import type { Requests } from './production.js'
+import { passage } from './routes.js'
+import { canFire } from './defense.js'
+import { regroup } from './islands.js'
 
-type Raid = {
+type Role = 'spy' | 'engineer' | 'tany' | 'terror'
+type Raid = Point & {
   target: number
-  x: number
-  y: number
   until: number
-  spy: boolean
+  role: Role
+  vehicle: string
   agent: number
   carrier: number
   loaded: boolean
   dropped: boolean
-  flank: Point | null
+  regroupUntil?: number
 }
 
-function selectTarget(f: Front, spy: boolean) {
-  const { enemies, products, tag, h, home, connected } = f
-  let best: Row | undefined,
-    score = -Infinity
-  for (const r of enemies) {
-    const d = products[r.type]!
-    if (!building(d) || r.combat?.controlled || r.combat?.shield || !connected('foot', home, r)) continue
-    let value = 0
-    if (spy) {
-      if (!tag(r.type, 'spyable')) continue
-      if (d.producers.includes('vehicle') && !h.spyTech.includes('veteran-vehicle')) value = 100
-      else if (d.producers.includes('infantry') && !h.spyTech.includes('veteran-infantry')) value = 95
-      else if (d.provides.includes('tech') && !h.spyTech.includes('stolen-' + d.faction)) value = 60
-    } else if (d.capturable) {
-      value = tag(r.type, 'yard') ? 115 : d.power >= 1000 ? 110 : d.provides.includes('factory') ? 90 : 0
+function value(f: Front, r: Row, role: Role) {
+  const d = f.products[r.type]!
+  if (
+    !building(d) ||
+    r.combat?.construction?.reverse ||
+    r.combat?.controlled ||
+    r.combat?.shield ||
+    r.combat?.c4 ||
+    f.tag(r.type, 'invulnerable')
+  )
+    return 0
+  if (role === 'spy') {
+    if (!f.tag(r.type, 'spyable')) return 0
+    const tech = f.h.spyTech
+    if (d.producers.includes('vehicle') && !tech.includes('veteran-vehicle')) return 100
+    if (d.producers.includes('infantry') && !tech.includes('veteran-infantry')) return 95
+    return d.provides.includes('tech') && !tech.includes('stolen-' + d.faction) ? 60 : 0
+  }
+  if (role === 'engineer' && !d.capturable) return 0
+  if (role === 'tany' && f.tag(r.type, 'c4-proof')) return 0
+  if (f.tag(r.type, 'superweapon') || f.tag(r.type, 'yard')) return 115
+  if (d.power >= 1000) return 110
+  if (d.provides.includes('factory') || d.provides.includes('tech')) return 90
+  if (d.provides.includes('proc') || d.income) return 75
+  return d.group === 'structure' ? 45 : 0
+}
+
+// Approach an open edge, never the centre of a building or a sealed wall.
+// Engineer drops require a safe landing as well as a safe flight.
+function approach(f: Front, from: Point, target: Row, movement: string, role: Role, unit?: Row) {
+  const d = f.products[target.type]!
+  const mission = role === 'engineer' ? 'engineer' : 'assault'
+  const walk = role !== 'terror' ? passage(f, 'foot', mission) : undefined
+  const route = passage(f, movement, mission)
+  const edges = [...ring(target, d.width, d.height)]
+    .filter(
+      (p) =>
+        f.connected(movement, from, p) &&
+        f.connected('foot', p, p) &&
+        !f.foundations().has(p.y * f.b.width + p.x) &&
+        (!walk || walk(p, p)),
+    )
+    .sort((a, b) => distance(a, from) - distance(b, from))
+  for (const edge of edges) {
+    const via = route(from, edge, unit)
+    if (via) return { edge, via }
+  }
+  // Touch down just outside AA range and cover the last few cells on
+  // foot. Do not use this to bypass a wall or a defended entry tile.
+  if (movement === 'air' && walk && edges.length) {
+    for (const radius of [4, 6, 8])
+      for (const edge of ring(target, d.width, d.height, radius)) {
+        if (
+          f.foundations().has(edge.y * f.b.width + edge.x) ||
+          !edges.some((p) => distance(p, edge) <= radius ** 2 && walk(edge, p) === p)
+        )
+          continue
+        const via = route(from, edge, unit)
+        if (via) return { edge, via }
+      }
+  }
+  // The suicide squad may commit against a defended perimeter.
+  if (edges[0] && !walk) return { edge: edges[0], via: edges[0] }
+  return undefined
+}
+
+function selectTarget(f: Front, role: Role, truck: string, from: Point = f.home) {
+  const movement = truck ? f.units[truck]!.movement : 'foot'
+  const ranked: { r: Row; score: number }[] = []
+  for (const r of f.enemies) {
+    let score = value(f, r, role)
+    if (!score || (role === 'spy' && !f.connected('foot', f.home, r))) continue
+    for (const e of f.enemies) {
+      if (e === r || distance(r, e) > 10 ** 2) continue
+      if (role === 'spy' && f.tag(e.type, 'detect-disguise')) score -= 85
+      if (role === 'engineer' && f.products[e.type]!.capturable) score += 5
+      if (f.armed(e)) score -= role === 'spy' ? 3 : f.products[e.type]!.group === 'defense' ? 22 : 6
     }
-    if (!value) continue
-    const defenders = enemies.filter((e) => e !== r && distance(r, e) < 9 ** 2)
-    for (const e of defenders) {
-      if (spy && tag(e.type, 'detect-disguise')) value -= 85
-      if (f.armed(e)) value -= spy ? 3 : products[e.type]!.group === 'defense' ? 22 : 6
+    score -= Math.sqrt(distance(from, r)) / 5
+    if (score > 15) ranked.push({ r, score })
+  }
+  return ranked
+    .sort((a, b) => b.score - a.score || a.r.id - b.r.id)
+    .find(({ r }) => role === 'spy' || approach(f, from, r, movement, role))?.r
+}
+
+const crew = (f: Front, role: Role) =>
+  role === 'engineer' || role === 'spy'
+    ? f.find('infantry', role)
+    : f.choices.includes(role)
+      ? role
+      : undefined
+const matches = (f: Front, r: Row, role: Role) => r.type === role || f.tag(r.type, role)
+const boarding = (r: Row, id: number) => {
+  const m = r.own?.status?.mission
+  return m?.kind === 'enter' && m.target === id
+}
+
+function prepare(f: Front, hold: boolean): Raid | undefined {
+  const { h, my, choices, tick } = f
+  const have = (id: string) =>
+    my.some((r) => r.type === id && f.near(r) && !f.assigned.has(r.id) && !r.combat?.passengers)
+  const usable = (id: string) => have(id) || choices.includes(id)
+  const missions: [Role, string][] = []
+  const ready =
+    !hold ||
+    (((h.credits >= 5000 && f.has('tech')) || (h.credits >= 12000 && f.has('radar'))) &&
+      (!f.land || f.armor.length >= 1))
+  if (ready) {
+    if (usable('terror') && usable('htk') && (h.credits >= 3500 || f.armor.length >= 4))
+      missions.push(['terror', 'htk'])
+    const airlift = usable('shad') && (have('shad') || h.credits >= 4800) && crew(f, 'engineer')
+    const commando =
+      have('tany') ||
+      h.queues.infantry.some((j) => j.type === 'tany') ||
+      (choices.includes('tany') && h.credits >= 4200 && !f.types.has('tany'))
+    if (commando) {
+      // Take an available IFV or bypass known flak by land. selectTarget
+      // still requires a connected route and a free demolition position.
+      const drive =
+        !have('shad') &&
+        (have('fv') || (f.land && f.enemies.some((e) => f.tag(e.type, 'antiair') && !e.combat?.disabled)))
+      const cars = drive ? ['fv', 'shad'] : ['shad', 'fv']
+      for (const id of cars) if (usable(id)) missions.push(['tany', id])
     }
-    value -= Math.sqrt(distance(home, r)) / 5
-    if (value > score && value > 15) {
-      best = r
-      score = value
+    if (airlift) missions.push(['engineer', 'shad'])
+  }
+  if (crew(f, 'spy') && (ready || !usable('shad') || h.credits < 4800)) missions.push(['spy', ''])
+  if (!hold && crew(f, 'engineer')) {
+    const car = ['fv', 'htk'].find(usable)
+    if (car) missions.push(['engineer', car])
+  }
+  for (const [role, vehicle] of missions) {
+    const r = selectTarget(f, role, vehicle)
+    if (!r) continue
+    return {
+      target: r.id,
+      x: r.x,
+      y: r.y,
+      role,
+      vehicle,
+      agent: 0,
+      carrier: 0,
+      loaded: false,
+      dropped: false,
+      until: tick + 7200,
     }
   }
-  return best
+  return undefined
 }
 
-function detour(f: Front, r: Row, at: Point) {
-  const length = Math.sqrt(distance(r, at))
-  if (length < 25) return null
-  let best: Point | null = null,
-    score = Infinity
-  for (const k of [0, 0.24, -0.24, 0.37, -0.37]) {
-    const q = {
-      x: Math.round(r.x + (at.x - r.x) * 0.7 + (at.y - r.y) * k),
-      y: Math.round(r.y + (at.y - r.y) * 0.7 - (at.x - r.x) * k),
-    }
-    if (!f.connected(f.units[r.type]!.movement, r, q)) continue
-    const risk =
-      f.enemies.reduce((sum, e) => sum + (f.armed(e) ? 400 / (1 + distance(e, q)) : 0), 0) + Math.abs(k)
-    if (risk < score) {
-      score = risk
-      best = k ? q : null
+// Passengers receive fresh entity ids on disembarking. Find them at the
+// drop zone, keep existing entry orders, and split the engineers by target.
+function assault(f: Front, a: Raid, at: Point) {
+  const group = f.my.filter(
+    (r) => matches(f, r, a.role) && f.ready(r) && !f.assigned.has(r.id) && distance(r, at) <= 10 ** 2,
+  )
+  const targets = f.enemies.filter((r) => distance(r, at) <= 13 ** 2 && value(f, r, a.role) > 0)
+  targets.sort(
+    (u, v) =>
+      Number(v.id === a.target) - Number(u.id === a.target) ||
+      value(f, v, a.role) - value(f, u, a.role) ||
+      distance(u, at) - distance(v, at),
+  )
+  const claimed = new Set<number>()
+  let active = false
+  for (const unit of group) {
+    const state = unit.own!
+    const m = state.status?.mission
+    if (a.role === 'engineer') {
+      const sorted =
+        m?.kind === 'enter'
+          ? [...targets].sort((u, v) => Number(v.id === m.target) - Number(u.id === m.target))
+          : targets
+      let ordered = false
+      for (const r of sorted) {
+        if (claimed.has(r.id)) continue
+        const path = approach(f, unit, r, 'foot', 'engineer', unit)
+        if (!path) continue
+        claimed.add(r.id)
+        f.assigned.add(unit.id)
+        if (path.via !== path.edge) f.move(unit, path.via)
+        else if (!boarding(unit, r.id)) f.issue(unit, 'order:enter', { target: r.id })
+        active = ordered = true
+        break
+      }
+      if (!ordered && m?.kind === 'enter' && f.enemies.some((r) => r.id === m.target))
+        f.issue(unit, 'order:stop')
+    } else {
+      const target = targets.find((r) => canFire(f, unit, r))
+      if (!target) continue
+      active = true
+      f.assigned.add(unit.id)
+      if (state.order.kind !== 'attack' || state.order.target !== target.id)
+        f.issue(unit, 'order:attack', { target: target.id })
     }
   }
-  return best
+  return active
 }
 
-// A real passenger leaves the observation and receives a new entity id on
-// disembarking. Reacquire it next to the vehicle, never by guessing an id.
+// A missing result ends the mission. An empty request keeps the current
+// orders running without reserving a production lane.
+function infiltrate(f: Front, a: Raid, target: Row | undefined): Requests | undefined {
+  const { my, assigned, ready, enemies, issue, move } = f
+  const infantry = crew(f, 'spy')
+  const agent = my.find((r) =>
+    a.agent ? r.id === a.agent : f.tag(r.type, 'spy') && ready(r) && !assigned.has(r.id),
+  )
+  if (!agent) return a.agent || !infantry ? undefined : { infantry }
+  a.agent = agent.id
+  assigned.add(agent.id)
+  if (!agent.own!.status?.disguise) {
+    const model = enemies.find(
+      (r) => f.products[r.type]!.group === 'infantry' && r.owner === target?.owner,
+    )
+    if (model) issue(agent, 'order:disguise', { target: model.id })
+  }
+  if (!target) move(agent, a)
+  else if (!boarding(agent, target.id)) issue(agent, 'order:enter', { target: target.id })
+  return {}
+}
+
+function board(
+  f: Front,
+  a: Raid,
+  car: Row,
+  waiting: Row[],
+  capacity: number,
+  infantry: string | undefined,
+): Requests | undefined {
+  const { h, ready, assigned, issue } = f
+  const count = car.combat?.passengers ?? 0
+  if (a.loaded) return undefined
+  const order = car.own!.order
+  if (order.kind !== 'idle' && (order.kind !== 'move' || distance(car, order.destination) > 3 ** 2))
+    issue(car, 'order:stop')
+  const id = car.id
+  waiting.sort(
+    (u, v) => Number(boarding(v, id)) - Number(boarding(u, id)) || distance(u, car) - distance(v, car),
+  )
+  for (const r of waiting.slice(0, capacity - count)) {
+    assigned.add(r.id)
+    if (ready(r) && !boarding(r, id)) issue(r, 'order:enter', { target: id })
+  }
+  if (count + waiting.length >= capacity || h.queues.infantry.some((j) => j.type === infantry)) return {}
+  return infantry ? { infantry } : undefined
+}
+
+function deliver(f: Front, a: Raid, car: Row, target: Row | undefined) {
+  const { tick, move, issue } = f
+  a.loaded = true
+  const movement = f.units[car.type]!.movement
+  // An advancing flak track may block the flight for a few seconds.
+  // Give a full airlift one chance to re-approach without retraining it.
+  const withdraw = () => {
+    if (a.regroupUntil || movement !== 'air' || car.hp * 2 < car.maxHp) return false
+    a.regroupUntil = tick + 450
+    regroup(f, car)
+    return true
+  }
+  if (a.regroupUntil && tick < a.regroupUntil) {
+    regroup(f, car)
+    return true
+  }
+  if (!target && !f.visible(a)) {
+    const via = passage(f, movement, a.role === 'engineer' ? 'engineer' : 'assault')(car, a, car)
+    if (!via) return withdraw()
+    move(car, via)
+    return true
+  }
+  let path = target && value(f, target, a.role) > 0 && approach(f, car, target, movement, a.role, car)
+  if (!path) {
+    target = selectTarget(f, a.role, car.type, car)
+    if (!target) return withdraw()
+    a.target = target.id
+    a.x = target.x
+    a.y = target.y
+    path = approach(f, car, target, movement, a.role, car)
+  }
+  if (!path) return false
+  const radius = a.role === 'terror' ? 4 : 2
+  if (
+    path.edge === path.via &&
+    f.connected('foot', car, path.edge) &&
+    (distance(car, path.edge) <= radius ** 2 ||
+      (car.hp * 3 < car.maxHp && distance(car, path.edge) <= 7 ** 2))
+  ) {
+    const order = car.own!.order
+    if (
+      movement === 'air' &&
+      order.kind === 'move' &&
+      distance(order.destination, path.edge) > radius ** 2
+    ) {
+      issue(car, 'order:stop')
+      return true
+    }
+    issue(car, 'order:unload')
+    a.dropped = true
+    a.x = car.x
+    a.y = car.y
+    a.until = Math.min(a.until, tick + 1800)
+  } else move(car, path.via)
+  return true
+}
+
 export class RaidPlanner {
   private raid: Raid | undefined
   private retry = 0
+  get carrier() {
+    return this.raid?.carrier
+  }
   save(): Json {
     return {
       retry: this.retry,
-      raid: this.raid ? { ...this.raid, flank: this.raid.flank ? { ...this.raid.flank } : null } : null,
+      raid: this.raid ? { ...this.raid, spy: this.raid.role === 'spy', flank: null } : null,
     }
   }
   restore(value: Json, bounds: { width: number; tiles: readonly string[] }) {
@@ -96,191 +352,128 @@ export class RaidPlanner {
         (r.flank === null || record(r.flank)),
       'INVALID_RAID',
     )
-    const x = (v: unknown) => integer(v, 'x', 0, bounds.width - 1)
-    const y = (v: unknown) => integer(v, 'y', 0, bounds.tiles.length - 1)
+    // Original saves used spy plus a single engineer and no vehicle type.
+    const role = r.role ?? (r.spy ? 'spy' : 'engineer')
+    const vehicle = r.vehicle ?? ''
+    check(
+      (role === 'spy' || role === 'engineer' || role === 'tany' || role === 'terror') &&
+        (vehicle === '' || vehicle === 'fv' || vehicle === 'shad' || vehicle === 'htk'),
+      'INVALID_RAID',
+    )
+    if (r.flank) {
+      integer(r.flank.x, 'x', 0, bounds.width - 1)
+      integer(r.flank.y, 'y', 0, bounds.tiles.length - 1)
+    }
     this.raid = {
-      spy: r.spy,
+      role,
+      vehicle,
       agent: integer(r.agent, 'agent'),
       loaded: r.loaded,
       dropped: r.dropped,
       carrier: integer(r.carrier, 'carrier'),
       target: integer(r.target, 'target', 1),
       until: integer(r.until, 'until'),
-      x: x(r.x),
-      y: y(r.y),
-      flank: r.flank ? { x: x(r.flank.x), y: y(r.flank.y) } : null,
+      ...(r.regroupUntil === undefined ? {} : { regroupUntil: integer(r.regroupUntil, 'regroupUntil') }),
+      x: integer(r.x, 'x', 0, bounds.width - 1),
+      y: integer(r.y, 'y', 0, bounds.tiles.length - 1),
     }
   }
   step(f: Front, holdVehicles: boolean): Requests {
-    const { tick, h, my, tag, find, threats, choices, ready, enemies, products, units, issue, move } = f
-    // Boarding can finish after a retreat or a change of target. An IFV
-    // carrying an engineer has a repair arm instead of its missile launcher.
-    for (const r of my) {
-      const passenger = r.own?.status?.firstPassenger
-      if (
-        f.assigned.has(r.id) ||
-        !passenger ||
-        !tag(passenger, 'engineer') ||
-        tag(r.type, 'ifv') ||
-        r.id === this.raid?.carrier ||
-        !ready(r)
-      )
-        continue
-      issue(r, 'order:unload')
-    }
-    const vehicle = choices.find(
-      (id) =>
-        products[id]!.group === 'vehicle' &&
-        tag(id, 'transport') &&
-        !tag(id, 'open') &&
-        units[id]!.movement !== 'air',
-    )
-    const spy = find('infantry', 'spy'),
-      engineer = find('infantry', 'engineer')
-    const loaded = (r: Row) => r.own?.status?.firstPassenger
-    const ownTruck = (r: Row) =>
-      !f.assigned.has(r.id) &&
-      tag(r.type, 'transport') &&
-      !tag(r.type, 'open') &&
-      products[r.type]!.group === 'vehicle' &&
-      ready(r)
+    const { tick, h, my, threats, ready, enemies, issue, assigned } = f
     if (!this.raid) {
       if (
         tick < this.retry ||
         threats.length ||
-        !f.land ||
         !f.has('factory') ||
         h.credits < 1800 ||
         (!f.armor.length && h.credits < 5000) ||
         f.style === 'classic'
       )
         return {}
-      const steal = spy && selectTarget(f, true)
-      const target = steal || (!holdVehicles && engineer && vehicle && selectTarget(f, false))
-      if (!target) return {}
-      this.raid = {
-        target: target.id,
-        x: target.x,
-        y: target.y,
-        spy: !!steal,
-        agent: 0,
-        carrier: 0,
-        loaded: false,
-        dropped: false,
-        flank: null,
-        until: tick + 7200,
+      this.raid = prepare(f, holdVehicles)
+      if (!this.raid) {
+        this.retry = tick + 300
+        return {}
       }
     }
     const a = this.raid
-    const target = enemies.find((r) => r.id === a.target)
-    const role = a.spy ? 'spy' : 'engineer'
-    let car = my.find((r) => r.id === a.carrier && ownTruck(r))
+    let target = enemies.find((r) => r.id === a.target)
+    let car = my.find((r) => r.id === a.carrier)
     const stop = () => {
-      if (car && loaded(car)) issue(car, 'order:unload')
+      if (car && !a.dropped) {
+        for (const r of my) if (ready(r) && boarding(r, car.id)) issue(r, 'order:stop')
+        // A loaded repair IFV is exempt from the general recall. Cancel
+        // its raid course before releasing it to the repair planner.
+        if (car.combat?.passengers && a.role === 'engineer' && f.tag(car.type, 'ifv')) {
+          assigned.add(car.id)
+          if (ready(car)) regroup(f, car)
+        } else if (car.combat?.passengers) assigned.delete(car.id)
+      }
       this.raid = undefined
-      this.retry = tick + 2700
+      this.retry = tick + 1800
       return {}
     }
-    if (
-      tick > a.until ||
-      (!target && f.visible(a)) ||
-      (!a.loaded && threats.length >= 3) ||
-      (!car && a.carrier)
-    )
-      return stop()
-    const agent = my.find(
+    if (tick > a.until) return stop()
+    if (a.dropped) {
+      if (car?.combat?.passengers) {
+        assigned.add(car.id)
+        if (ready(car) && car.own!.status?.mission?.kind !== 'unload') issue(car, 'order:unload')
+        return {}
+      }
+      return assault(f, a, a) ? {} : stop()
+    }
+    if ((!a.loaded && threats.length >= 3) || (!car && a.carrier)) return stop()
+    if (!a.loaded && (target ? !value(f, target, a.role) : f.visible(a))) {
+      target = selectTarget(f, a.role, a.vehicle, car)
+      if (!target) return stop()
+      a.target = target.id
+      a.x = target.x
+      a.y = target.y
+    }
+    if (a.role === 'spy') return infiltrate(f, a, target) ?? stop()
+    const infantry = crew(f, a.role)
+    if (!a.vehicle) a.vehicle = car?.type ?? f.choices.find((id) => id === 'fv' || id === 'htk') ?? ''
+    if (!a.vehicle) return stop()
+    const capacity =
+      a.role === 'terror' || (a.role === 'engineer' && a.vehicle === 'shad')
+        ? f.products[a.vehicle]!.occupants
+        : 1
+    const waiting = my.filter(
       (r) =>
-        tag(r.type, role) &&
-        ready(r) &&
-        !f.assigned.has(r.id) &&
-        (a.dropped ? distance(r, car ?? a) < 6 ** 2 : f.near(r)) &&
-        (r.own!.status?.mission?.kind !== 'enter' ||
-          r.own!.status.mission.target === a.carrier ||
-          r.own!.status.mission.target === a.target),
+        matches(f, r, a.role) &&
+        !assigned.has(r.id) &&
+        (boarding(r, a.carrier) || (f.near(r) && r.own?.status?.mission?.kind !== 'enter')),
     )
-    if (a.dropped && car && loaded(car)) {
-      issue(car, 'order:unload')
-      return {}
-    }
-    if (a.dropped || a.spy) {
-      const spyOnFoot = a.spy && my.find((r) => tag(r.type, 'spy') && ready(r))
-      const unit = a.agent ? my.find((r) => r.id === a.agent) : agent || spyOnFoot
-      if (a.agent && !unit) return stop()
-      if (!unit) return a.dropped ? stop() : spy ? { infantry: spy } : stop()
-      a.agent = unit.id
-      f.assigned.add(unit.id)
-      if (a.spy && !unit.own!.status?.disguise) {
-        const model = enemies.find(
-          (r) => products[r.type]!.group === 'infantry' && r.owner === target?.owner,
-        )
-        if (model) issue(unit, 'order:disguise', { target: model.id })
-      }
-      if (!target) move(unit, a)
-      else {
-        const m = unit.own!.status?.mission
-        if (m?.kind !== 'enter' || m.target !== target.id)
-          issue(unit, 'order:enter', { target: target.id })
-      }
-      return {}
-    }
     if (!car) {
       car = my.find(
         (r) =>
-          ownTruck(r) &&
+          r.type === a.vehicle &&
+          !assigned.has(r.id) &&
           !r.combat?.passengers &&
-          !f.assigned.has(r.id) &&
           f.near(r) &&
-          !my.some((u) => {
-            const m = u.own!.status?.mission
-            return m?.kind === 'enter' && m.target === r.id
-          }),
+          !my.some((u) => boarding(u, r.id)),
       )
       if (!car) {
-        if (my.some((r) => r.type === vehicle && r.own!.status?.mission?.kind === 'exit')) return {}
-        return vehicle ? { vehicle } : stop()
+        if (!f.choices.includes(a.vehicle)) return stop()
+        // Train the squad while its transport rolls out. A late launch
+        // loses the window before the next layer of defenses goes up.
+        for (const unit of waiting.slice(0, capacity)) assigned.add(unit.id)
+        return {
+          vehicle: a.vehicle,
+          ...(waiting.length < capacity && infantry && h.credits >= 4800 ? { infantry } : {}),
+        }
       }
       a.carrier = car.id
     }
-    f.assigned.add(car.id)
-    const passenger = loaded(car)
-    if (!passenger) {
-      if (a.loaded || !engineer) return stop()
-      const order = car.own!.order
-      // Let the factory clear its exit while the engineer is on the way.
-      if (order.kind !== 'idle' && (order.kind !== 'move' || distance(car, order.destination) > 3 ** 2))
-        issue(car, 'order:stop')
-      if (!agent)
-        return my.some((r) => r.type === engineer && r.own!.status?.mission?.kind === 'exit')
-          ? {}
-          : { infantry: engineer }
-      f.assigned.add(agent.id)
-      const m = agent.own!.status?.mission
-      if (m?.kind !== 'enter' || m.target !== car.id) issue(agent, 'order:enter', { target: car.id })
+    assigned.add(car.id)
+    const count = car.combat?.passengers ?? 0
+    const passenger = car.own!.status?.firstPassenger
+    if (passenger && passenger !== a.role && !f.tag(passenger, a.role)) return stop()
+    if (!ready(car)) {
+      if (a.role === 'tany' && waiting[0]) assigned.add(waiting[0].id)
       return {}
     }
-    if (!tag(passenger, 'engineer')) return stop()
-    if (!a.loaded) {
-      a.loaded = true
-      a.flank = detour(f, car, a)
-    }
-    if (a.flank && distance(a.flank, car) > 4 ** 2 && distance(car, a) > distance(a.flank, a)) {
-      move(car, a.flank)
-      return {}
-    }
-    a.flank = null
-    if (!target) {
-      move(car, a)
-      return {}
-    }
-    const d = products[target.type]!
-    const edge = [...ring(target, d.width, d.height)]
-      .filter((p) => f.connected(units[car!.type]!.movement, car!, p))
-      .sort((p, q) => distance(p, car!) - distance(q, car!))[0]
-    if (!edge) return stop()
-    if (distance(car, edge) <= 2 ** 2 || (car.hp * 3 < car.maxHp && distance(car, edge) <= 7 ** 2)) {
-      issue(car, 'order:unload')
-      a.dropped = true
-    } else move(car, edge)
-    return {}
+    if (count < capacity) return board(f, a, car, waiting, capacity, infantry) ?? stop()
+    return deliver(f, a, car, target) ? {} : stop()
   }
 }

@@ -1,5 +1,5 @@
 import { building, CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front, type TryEntry } from './front.js'
+import { airReach, distance, validMatchup, type Front, type TryEntry } from './front.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 
 // A passenger is absent from the unit list once aboard. Reserve the space
@@ -129,24 +129,15 @@ export function protectRefinery(f: Front) {
 // Hold the approach inside supporting fire. Attack orders on a distant GI
 // otherwise pull every conscript out of cover, often through a choke point.
 export function defend(f: Front) {
-  const { threats, force, home, assigned, near, units, products, tag, issue } = f
+  const { threats, force, home, assigned, near, products, tag, issue } = f
   if (!threats.length) return
   const first = threats[0]!
-  const agents = threats.filter((e) => f.intruder(e) && units[e.type]!.movement !== 'air')
   const homeDistance = distance(first, home)
   // The same frontline applies to every defender this turn. Resolve the
   // nearest guard once, retaining the first building on equal distance.
   let guard: Row | null | undefined
   for (const r of force) {
     if (assigned.has(r.id) || !near(r) || products[r.type]!.group === 'naval') continue
-    const agent = agents.find((e) => distance(r, e) <= 13 ** 2)
-    if (agent && canFire(f, r, agent)) {
-      assigned.add(r.id)
-      const order = r.own!.order
-      if (order.kind !== 'attack' || order.target !== agent.id)
-        issue(r, 'order:attack', { target: agent.id })
-      continue
-    }
     if (guard === null || homeDistance < 10 ** 2 || (!tag(r.type, 'basic') && !tag(r.type, 'sentry')))
       continue
     if (threats.some((e) => distance(e, r) <= 6 ** 2)) continue
@@ -274,10 +265,21 @@ export function intercept(f: Front) {
   const artillery =
     f.siegeFleet[0] ?? contacts.find((r) => tag(r.type, 'artillery') && tag(r.type, 'manual-fire'))
   const salvo = contacts.find((r) => r.combat?.missile)
-  if (!bomber && !artillery && !salvo) return
+  // Catch the loaded carrier on approach. After unloading, engage its
+  // crew before they can enter a building or detonate a charge.
+  const agents = f.threats.filter((e) => f.intruder(e) || e.type === 'terror' || e.type === 'tany')
+  if (!bomber && !artillery && !salvo && !agents.length) return
   const threatened = artillery && f.attackers.get(artillery.id)
   for (const r of f.force) {
     if (assigned.has(r.id) || products[r.type]!.group === 'naval' || !f.near(r)) continue
+    const intruder = agents.find((e) => distance(r, e) <= 13 ** 2 && canFire(f, r, e))
+    if (intruder) {
+      assigned.add(r.id)
+      const order = r.own!.order
+      if (order.kind !== 'attack' || order.target !== intruder.id)
+        issue(r, 'order:attack', { target: intruder.id })
+      continue
+    }
     const flying = units[r.type]!.movement === 'air'
     if (
       bomber &&
@@ -520,19 +522,20 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     victim.combat?.shield ||
     victim.combat?.phasing ||
     victim.combat?.lifted ||
+    !validMatchup(b, r, victim) ||
     target.tags.has('invulnerable')
-  )
-    return false
-  if (
-    profile.tags.has('magnet') &&
-    !building(products[victim.type]!) &&
-    (!['vehicle', 'naval'].includes(products[victim.type]!.group) || v.tags.includes('organic'))
   )
     return false
   if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !victim.combat?.surfaced)
     return false
   const air = !!victim.combat?.landing || (v.movement === 'air' && !victim.combat?.parked)
-  if (d.landTarget === 'never' && !air && !products[victim.type]!.marine) return false
+  // A transport is still listed under the navy after it beaches. Match
+  // the actual tile for amphibious targets before issuing a torpedo order.
+  const tile = b.tiles[victim.y]?.[victim.x]
+  const water =
+    (products[victim.type]!.marine && !v.tags.includes('amphibious')) ||
+    (!!tile && b.terrain[tile]!.marine)
+  if (!air && (water ? d.waterTarget : d.landTarget) === 'never') return false
   if (
     profile.tags.has('ifv') &&
     r.own?.status?.firstPassenger &&
@@ -543,9 +546,13 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
   return guns.some((id) => {
     const gun = b.guns[id],
       meta = b.weapons[id]
-    if (!gun || !meta || !(air ? meta.air : meta.ground) || !gun.verses[v.armor]) return false
-    if (!air && d.landTarget === 'secondary' && !products[victim.type]!.marine && id !== d.secondary)
+    if (!gun || !meta || meta.electricAssault || (victim.combat?.erasing && meta.effect !== 'erase'))
       return false
+    if (id === d.demolition && building(products[victim.type]!))
+      return !victim.combat?.c4 && !target.tags.has('c4-proof')
+    if (!(air ? meta.air : meta.ground) || !gun.verses[v.armor]) return false
+    if (air && !airReach(b, r, victim, gun.range)) return false
+    if (!air && d.landTarget === 'secondary' && !water && id !== d.secondary) return false
     if (
       !air &&
       products[victim.type]!.marine &&
@@ -553,8 +560,7 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
       (id === d.secondary) !== (!v.tags.includes('organic') && !v.tags.includes('amphibious'))
     )
       return false
-    if (!air && products[victim.type]!.marine && d.waterTarget === 'primary' && id === d.secondary)
-      return false
+    if (!air && water && d.waterTarget === 'primary' && id === d.secondary) return false
     if (
       gun.mode === 'control' &&
       (victim.combat?.controlled ||

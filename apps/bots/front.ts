@@ -1,4 +1,4 @@
-import { building, ring, CELL } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, ring, CELL, partners } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Info, Row, Point, Lane, regions } from '@ra2remake/engine/modules/tactics/api.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
@@ -6,6 +6,56 @@ import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+// A parked plane is still ineligible for the magnetic beam. A planted
+// charge also locks out a second demolition order on the same structure.
+export function validMatchup(b: Briefing, r: Row, target: Row) {
+  if (target.combat?.leaping) return false
+  const type = r.type
+  const aboard = r.own?.status?.firstPassenger
+  const vehicle = b.products[type]!
+  if (aboard && vehicle.passengerWeapons.length) {
+    const mode = b.products[aboard]!.passengerMode
+    const id =
+      (r.combat?.rank === 2 && vehicle.elitePassengerWeapons[mode]) || vehicle.passengerWeapons[mode]
+    if (id) {
+      const w = b.weapons[id]!
+      const air =
+        target.combat?.landing || (b.units[target.type]!.movement === 'air' && !target.combat?.parked)
+      if (w.effect === 'drone-repair' || (air ? !w.air : !w.ground)) return false
+    }
+  }
+  const d = b.products[target.type]!
+  if (building(d)) return !(target.combat?.c4 && b.products[type]!.demolition)
+  const u = b.units[target.type]!
+  // Boris can shoot infantry on shore, but his secondary is a designator
+  // for buildings. Do not infer damage against hulls from the rifle.
+  if (
+    d.marine &&
+    vehicle.waterTarget === 'hull-secondary' &&
+    !u.tags.includes('organic') &&
+    !u.tags.includes('amphibious') &&
+    !b.guns[vehicle.secondary]?.verses[u.armor]
+  )
+    return false
+  if (!b.units[type]!.tags.includes('magnet')) return true
+  return (
+    u.movement !== 'air' && (d.group === 'vehicle' || d.group === 'naval') && !u.tags.includes('organic')
+  )
+}
+// Aircraft can be vertically out of reach even at zero horizontal distance.
+export function airReach(b: Briefing, r: Row, target: Row, range: number) {
+  const missile = target.combat?.missile
+  if (
+    missile &&
+    !missile.progress &&
+    b.weapons[missile.weapon]?.flight?.course?.initialPitch !== undefined
+  )
+    return false
+  const height = (u: Row) =>
+    (u.combat?.missile?.lift ?? u.combat?.altitude ?? 0) +
+    104 * parseInt(b.levels?.[u.y]?.[u.x] ?? '0', 32)
+  return 100 * Math.abs(height(r) - height(target)) <= range
+}
 // The door can be several cells inside a ramp. Count through the
 // foundation to reserve the first exterior tile, including modded exits.
 export function outlet(p: Point, d: Briefing['products'][string]) {
@@ -197,6 +247,15 @@ export function front(
     : lead.map((r) => products[r.type]!.faction).find(Boolean) || house.faction
   const h = faction === house.faction ? house : { ...house, faction }
   const enemies = hostile.filter((r) => !profile[r.type]!.wall)
+  const teammates = b.teams?.[info.player]
+    ? rows.filter(
+        (r) =>
+          !r.own &&
+          r.owner &&
+          partners(b.teams, info.player, r.owner) &&
+          !h.eliminatedPlayers.includes(r.owner),
+      )
+    : []
   const choices = h.available.filter((id) => !h.locked[id])
   if (sides.size > 1)
     choices.sort(
@@ -411,6 +470,7 @@ export function front(
     provides,
     my,
     enemies,
+    teammates,
     count,
     has,
     choices,
