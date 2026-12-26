@@ -102,26 +102,36 @@ export function approachLane(
   const movement = units[lead.type]!.movement
   if (probe) score += 28
   if (score < 4) return best
-  for (const ahead of rush ? [0.48, 0.62] : [0.76, 0.55, 0.98, 1.12])
-    for (const sign of [side, -side]) {
-      const aim = {
-        x: Math.round(home.x + length * x * ahead - width * y * sign),
-        y: Math.round(home.y + length * y * ahead + width * x * sign),
-      }
-      let point: Point | undefined
-      for (let n = 0; n <= 4 && !point; n++)
-        for (const p of ring(aim, 1, 1, n)) {
-          if (!f.connected(movement, lead, p) || f.blocked().has(p.y * f.b.width + p.x)) continue
-          point = p
-          break
+  function checkLanes(offset: number) {
+    let reachable = false
+    for (const ahead of rush ? [0.48, 0.62] : [0.76, 0.55, 0.98, 1.12])
+      for (const sign of [side, -side]) {
+        const aim = {
+          x: Math.round(home.x + length * x * ahead - offset * y * sign),
+          y: Math.round(home.y + length * y * ahead + offset * x * sign),
         }
-      if (!point) continue
-      const value = cost(point)
-      if (value < score) {
-        best = point
-        score = value
+        let point: Point | undefined
+        for (let n = 0; n <= 4 && !point; n++)
+          for (const p of ring(aim, 1, 1, n)) {
+            if (!f.connected(movement, lead, p) || f.blocked().has(p.y * f.b.width + p.x)) continue
+            point = p
+            break
+          }
+        if (!point) continue
+        reachable = true
+        const value = cost(point)
+        if (value < score) {
+          best = point
+          score = value
+        }
       }
-    }
+    return reachable
+  }
+  // On a long, narrow battlefield both wide bends can be off the map.
+  // Try a tighter approach only if neither side was passable. Keep the
+  // normal exposure test and the wider clearance on multi-front maps.
+  const reachable = checkLanes(width)
+  if (!reachable && rush && f.b.starts.length === 2 && length > 70) checkLanes(width * 0.55)
   return best
 }
 
