@@ -20,7 +20,7 @@ import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
 import { focusFire } from './focus.js'
 import { airPressure, radiation } from './siege.js'
-import { approachLane, columnSize, multipleRivals } from './column.js'
+import { approachLane, columnSize, multipleRivals, regroupAtTurn } from './column.js'
 import {
   columnTarget,
   objectives,
@@ -221,6 +221,9 @@ export class Campaign {
     this.march(f, targets)
     this.assigned.clear()
     for (const id of f.assigned) this.assigned.add(id)
+    // The strategy's fallback targeting has no field geometry. Do not
+    // let it reinstate a pursuit that was just declined at the rim.
+    for (const id of f.unsafeApproach.keys()) this.assigned.add(id)
   }
 
   // An accepted entry can still end without a route. Count reissues from
@@ -455,6 +458,7 @@ export class Campaign {
             distance(r, objective) > 14 ** 2,
         )
         .sort((a, b) => distance(a, objective) - distance(b, objective))
+      regroupAtTurn(f, column, this.lastLane, this.waited)
       waitForPartner(f, column, this.waited)
       if (column.length >= 4) {
         const middle = column[Math.floor(column.length / 2)]!

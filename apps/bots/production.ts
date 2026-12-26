@@ -2,7 +2,7 @@ import { site, seaway, fortify } from './construction.js'
 import { type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { abundantOre, economy, recycle } from './economy.js'
-import { counterBattery } from './siege.js'
+import { airDefenses, counterBattery } from './siege.js'
 export { economy } from './economy.js'
 
 export type Requests = { infantry?: string; vehicle?: string }
@@ -783,21 +783,17 @@ export function produce(
   if (soviet && tech && workers >= 2 && (!land || armor.length >= 2)) {
     const relevant = (r: Row) => distance(r, f.objective) < 26 ** 2 || distance(r, f.home) < 30 ** 2
     const prisms = f.enemies.filter((r) => r.type === 'sref' && !r.combat?.shield && relevant(r))
-    const batteries = f.armedEnemies.filter((r) => tag(r.type, 'antiair') && relevant(r))
-    const heavyAA = batteries.length >= 4
-    // A mobile escort can move away. Overlapping fixed AA makes
-    // replacement helicopters a poor investment.
-    const exposedPrism = prisms.some(
-      (p) =>
-        batteries.filter((g) => products[g.type]!.group === 'defense' && distance(g, p) < 10 ** 2)
-          .length < 2,
-    )
+    const { flak } = airDefenses(f)
+    const heavyAA = flak.filter(relevant).length >= 4
+    // Two escorting IFVs can screen a Prism just like fixed batteries.
+    // Reassess as they separate so the factory can exploit a fresh gap.
+    const exposedPrism = prisms.some((p) => flak.filter((g) => distance(g, p) < 10 ** 2).length < 2)
     if (
       choices.includes('zep') &&
       !heavyAA &&
       !danger &&
       !numbers('zep') &&
-      (!prisms.length || numbers('schp')) &&
+      (!prisms.length || (exposedPrism && numbers('schp'))) &&
       stock >= (workers >= 3 ? 750 : 2500) &&
       (!land || numbers(tank) >= 3) &&
       (numbers('schp') || tick > 14000 || stock >= 5500)
@@ -806,7 +802,7 @@ export function produce(
     if (
       choices.includes('schp') &&
       numbers('schp') < (exposedPrism && armor.length >= 6 ? 2 : 1) &&
-      (!heavyAA || exposedPrism) &&
+      (prisms.length ? exposedPrism : !heavyAA) &&
       stock >= (prisms.length ? 350 : 800) &&
       (!danger || prisms.length)
     )

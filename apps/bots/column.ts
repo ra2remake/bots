@@ -125,6 +125,41 @@ export function approachLane(
   return best
 }
 
+// A column can stretch by several firing cycles on the first leg.
+// Wait only for nearby vehicles still advancing to this same waypoint.
+export function regroupAtTurn(
+  f: Front,
+  column: Row[],
+  turn: Point | undefined,
+  waited: Map<number, number>,
+) {
+  if (
+    !turn ||
+    f.tick < 14000 ||
+    column.length < 4 ||
+    distance(turn, f.home) <= 24 ** 2 ||
+    distance(turn, f.objective) <= 17 ** 2
+  )
+    return
+  const lead = column.filter((r) => distance(r, turn) < 6 ** 2 && f.idle(r) && !r.combat?.shield)
+  if (!lead.length || f.armedEnemies.some((e) => distance(turn, e) < 16 ** 2)) return
+  const following = column.filter((r) => {
+    const m = r.own!.status?.mission
+    return m?.kind === 'advance' && distance(m.target, turn) < 6 ** 2 && distance(r, turn) < 22 ** 2
+  })
+  if (
+    lead.length + following.length < 4 ||
+    following.filter((r) => distance(r, turn) > 7 ** 2).length < 2
+  )
+    return
+  const since = Math.min(...lead.map((r) => waited.get(r.id) ?? f.tick))
+  if (f.tick - since >= 120) return
+  for (const r of lead) {
+    waited.set(r.id, since)
+    f.assigned.add(r.id)
+  }
+}
+
 // Increase the fresh fighting group while replacement tanks are flowing.
 // A stalled factory or a long wait must not leave the last army at home.
 export function columnSize(f: Front) {

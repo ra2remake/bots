@@ -26,9 +26,10 @@ const inField = (fields: Field[], p: Point) =>
 // the near edge and let an existing outward move finish uninterrupted.
 function withdrawFromRadiation(f: Front, fields: Field[]) {
   for (const r of f.force) {
+    const movement = f.units[r.type]!.movement
     if (
       f.assigned.has(r.id) ||
-      f.units[r.type]!.movement !== 'foot' ||
+      movement === 'air' ||
       f.tag(r.type, 'radproof') ||
       r.combat?.deployed ||
       r.own!.status?.mission?.kind === 'enter'
@@ -39,7 +40,16 @@ function withdrawFromRadiation(f: Front, fields: Field[]) {
       ({ at, range }) =>
         distance(r, at) <= (range + 0.5) ** 2 || (step && distance(step, at) <= (range + 0.5) ** 2),
     )
-    if (!h) continue
+    if (!h) {
+      // Check the actual direction. Units along the rim are still free
+      // to intercept an aircraft or advance along an uncontaminated road.
+      if (f.idle(r) && fields.some(({ at, range }) => distance(r, at) <= (range + 2) ** 2))
+        f.unsafeApproach.set(r.id, (goal) =>
+          fields.some(({ at, range }) => clearance(r, goal, at) < range + 0.5),
+        )
+      continue
+    }
+    if (movement !== 'foot') continue
     const order = r.own!.order
     if (
       step &&
@@ -64,8 +74,7 @@ function withdrawFromRadiation(f: Front, fields: Field[]) {
 // whole field, including the outer ring and teammates stepping into it.
 export function radiation(f: Front) {
   const fields: Field[] = (f.h.hazards ?? []).filter((h) => h.intensity && h.until > f.tick)
-  if (fields.length) withdrawFromRadiation(f, fields)
-  if (!f.count('desolator')) return fields
+  if (!fields.length && !f.count('desolator')) return fields
   const exposed = (r: Row) =>
     !building(f.products[r.type]!) &&
     !f.tag(r.type, 'radproof') &&
@@ -147,6 +156,7 @@ export function radiation(f: Front) {
       if (at) f.move(r, at)
     }
   }
+  if (fields.length) withdrawFromRadiation(f, fields)
   return fields
 }
 
@@ -159,7 +169,7 @@ function landing(f: Front, p: Point, fields: Field[]) {
   )
 }
 
-function airDefenses(f: Front) {
+export function airDefenses(f: Front) {
   const flak = f.armedEnemies.filter(
     (e) => f.tag(e.type, 'antiair') || (e.type === 'bfrt' && e.combat?.passengers),
   )

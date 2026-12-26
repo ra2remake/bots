@@ -9,8 +9,14 @@ export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) *
 // A parked plane is still ineligible for the magnetic beam. A planted
 // charge also locks out a second demolition order on the same structure.
 export function validMatchup(b: Briefing, r: Row, target: Row) {
-  if (target.combat?.leaping) return false
+  if (r.combat?.leaping || target.combat?.leaping) return false
   const type = r.type
+  // The Drone has no fallback weapon when the host cannot be infested.
+  if (
+    type === 'dron' &&
+    (target.combat?.attached || b.units[target.type]!.tags.includes('parasite-immune'))
+  )
+    return false
   const aboard = r.own?.status?.firstPassenger
   const vehicle = b.products[type]!
   if (aboard && vehicle.passengerWeapons.length) {
@@ -295,9 +301,11 @@ export function front(
     if (lane !== 'civilian' && !h.queues[lane].length && !queue.has(lane)) queue.set(lane, id)
   }
   const assigned = new Set<number>()
+  const unsafeApproach = new Map<number, (point: Point) => boolean>()
   const idle = (r: Row) => r.own?.order.kind === 'idle' && !r.own.status?.mission
   const ready = (r: Row) =>
     !r.combat?.lifted &&
+    !r.combat?.leaping &&
     !r.combat?.phasing &&
     !r.combat?.disabled &&
     !r.combat?.controlled &&
@@ -312,6 +320,7 @@ export function front(
       mission = r.own!.status?.mission
     assigned.add(r.id)
     if (
+      unsafeApproach.get(r.id)?.(at) ||
       (advance && mission?.kind === 'advance' && distance(mission.target, at) <= 1) ||
       (!advance && order.kind === 'move' && !mission && distance(order.destination, at) <= 1) ||
       distance(r, at) === 0
@@ -493,6 +502,7 @@ export function front(
     queue,
     plan,
     assigned,
+    unsafeApproach,
     idle,
     ready,
     issue,

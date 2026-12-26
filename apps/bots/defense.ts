@@ -180,7 +180,7 @@ export function respond(f: Front, chasing: Map<number, number>) {
     const r = f.my.find((u) => u.id === id)
     if (r && assigned.has(id) && f.enemies.some((e) => e.id === target && e.type === 'sref')) continue
     const order = r?.own?.order
-    if (r && !assigned.has(id) && order?.kind === 'attack' && order.target === target) {
+    if (r && f.ready(r) && !assigned.has(id) && order?.kind === 'attack' && order.target === target) {
       if (contacts.some((e) => e.id === target && canFire(f, r, e))) {
         assigned.add(id)
         continue
@@ -545,6 +545,7 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
   )
     return false
   const guns = r.combat?.deployed && d.alternate ? [d.alternate] : profile.guns
+  const unsafe = f.unsafeApproach.get(r.id)
   return guns.some((id) => {
     const gun = b.guns[id],
       meta = b.weapons[id]
@@ -554,6 +555,10 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
       return !victim.combat?.c4 && !target.tags.has('c4-proof')
     if (!(air ? meta.air : meta.ground) || !gun.verses[v.armor]) return false
     if (air && !airReach(b, r, victim, gun.range)) return false
+    if (unsafe) {
+      const at = nearest(r, victim, products[victim.type]!)
+      if (distance(r, at) > (gun.range / CELL) ** 2 && unsafe(at)) return false
+    }
     if (!air && d.landTarget === 'secondary' && !water && id !== d.secondary) return false
     if (
       !air &&
