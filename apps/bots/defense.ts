@@ -570,7 +570,8 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     if (!air && water && d.waterTarget === 'primary' && id === d.secondary) return false
     if (
       gun.mode === 'control' &&
-      (victim.combat?.controlled ||
+      (f.resisted.has(victim.id) ||
+        victim.combat?.controlled ||
         r.combat?.controlled ||
         (v.immune &&
           !(

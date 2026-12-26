@@ -301,6 +301,7 @@ export function front(
     if (lane !== 'civilian' && !h.queues[lane].length && !queue.has(lane)) queue.set(lane, id)
   }
   const assigned = new Set<number>()
+  const controlOrders = new Set<number>()
   const unsafeApproach = new Map<number, (point: Point) => boolean>()
   const idle = (r: Row) => r.own?.order.kind === 'idle' && !r.own.status?.mission
   const ready = (r: Row) =>
@@ -313,6 +314,8 @@ export function front(
     r.own?.status?.mission?.kind !== 'exit'
   const issue = (r: Row, type: string, payload: PlayerIntent['payload'] = {}) => {
     assigned.add(r.id)
+    if (type === 'order:attack' && tag(r.type, 'tether') && typeof payload.target === 'number')
+      controlOrders.add(payload.target)
     send(type, { entity: r.id, ...payload })
   }
   const move = (r: Row, at: Point, advance = false) => {
@@ -502,6 +505,8 @@ export function front(
     queue,
     plan,
     assigned,
+    controlOrders,
+    resisted: new Set<number>(),
     unsafeApproach,
     idle,
     ready,

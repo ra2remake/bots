@@ -52,6 +52,7 @@ export class Campaign {
   private lastGain = 0
   private lastLane: { x: number; y: number } | undefined
   private readonly chasing = new Map<number, number>()
+  private readonly controlAttempts = new Map<number, { tick: number; tries: number }>()
   private readonly wave = new Set<number>()
   private readonly waited = new Map<number, number>()
   private readonly attempts = new Map<
@@ -59,7 +60,10 @@ export class Campaign {
     { cell: number; goal: number; tick: number; tries: number }
   >()
   readonly assigned = new Set<number>()
-  constructor(private readonly b: Briefing) {
+  constructor(
+    private readonly b: Briefing,
+    private readonly cadence: number,
+  ) {
     this.yr = Object.values(b.units).some((u) => u.tags.includes('tankbunker'))
   }
   save(): Json {
@@ -74,6 +78,9 @@ export class Campaign {
       lastGain: this.lastGain,
       lastLane: this.lastLane ? [this.lastLane.x, this.lastLane.y] : null,
       chasing: [...this.chasing],
+      ...(this.controlAttempts.size && {
+        controlAttempts: [...this.controlAttempts].map(([id, a]) => [id, a.tick, a.tries]),
+      }),
       wave: [...this.wave],
       waited: [...this.waited],
       attempts: [...this.attempts].map(([id, a]) => [id, a.cell, a.goal, a.tick, a.tries]),
@@ -117,6 +124,16 @@ export class Campaign {
       check(Array.isArray(pair), 'INVALID_CHASE')
       this.chasing.set(integer(pair[0], 'defender', 1), integer(pair[1], 'attacker', 1))
     }
+    this.controlAttempts.clear()
+    const controlAttempts = raw.controlAttempts ?? []
+    check(Array.isArray(controlAttempts), 'INVALID_CONTROL_ATTEMPTS')
+    for (const item of controlAttempts) {
+      check(Array.isArray(item), 'INVALID_CONTROL_ATTEMPT')
+      this.controlAttempts.set(integer(item[0], 'target', 1), {
+        tick: integer(item[1], 'tick'),
+        tries: integer(item[2], 'tries', 1, 3),
+      })
+    }
     this.waited.clear()
     const waited = raw.waited ?? []
     check(Array.isArray(waited), 'INVALID_MUSTER')
@@ -129,6 +146,21 @@ export class Campaign {
   }
   step(f: Front, oil: boolean, rescue: boolean, bridge: Row | undefined, repair: boolean) {
     const { h, tick, my, enemies, units, tag, products, send, queue } = f
+    // A disguise may conceal a unit already under someone else's control.
+    // Count decisions, not shooters. A continuing attack is still in progress.
+    for (const [id, last] of this.controlAttempts) {
+      const pause = last.tries >= 3
+      if (
+        tick - last.tick > (pause ? 240 : this.cadence) ||
+        !enemies.some((e) => e.id === id) ||
+        my.some((r) => {
+          const order = r.own!.order
+          return order.kind === 'attack' && order.target === id && tag(r.type, 'tether')
+        })
+      )
+        this.controlAttempts.delete(id)
+      else if (pause) f.resisted.add(id)
+    }
     if (bridge) f.assigned.add(bridge.id)
     if (
       f.siegeFleet.length ||
@@ -219,11 +251,15 @@ export class Campaign {
     // Keep both a Chronosphere landing and a shielded attack on the front.
     if (landing) for (const id of landing) this.wave.add(id)
     this.march(f, targets)
+    for (const id of f.controlOrders)
+      if (!f.resisted.has(id))
+        this.controlAttempts.set(id, { tick, tries: (this.controlAttempts.get(id)?.tries ?? 0) + 1 })
     this.assigned.clear()
     for (const id of f.assigned) this.assigned.add(id)
     // The strategy's fallback targeting has no field geometry. Do not
     // let it reinstate a pursuit that was just declined at the rim.
     for (const id of f.unsafeApproach.keys()) this.assigned.add(id)
+    if (f.resisted.size) for (const r of my) if (tag(r.type, 'tether')) this.assigned.add(r.id)
   }
 
   // An accepted entry can still end without a route. Count reissues from

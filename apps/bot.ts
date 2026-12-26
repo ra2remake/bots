@@ -230,7 +230,7 @@ export class Bot {
     }
     this.oilMode = !processor
     // Keep the generic controller for small scenarios without the skirmish roster.
-    if (yard) this.campaign = new Campaign(b)
+    if (yard) this.campaign = new Campaign(b, cadence)
   }
   // Only decisions and knowledge belonging to this seat survive a restore.
   // The public terrain cache and derived connectivity functions are rebuilt.
