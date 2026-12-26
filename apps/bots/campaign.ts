@@ -19,12 +19,23 @@ import { rallyInfantry, heroes, reactors } from './missions.js'
 import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
 import { focusFire } from './focus.js'
-import { objectives, search, harass, protectMines, reinforce } from './objectives.js'
+import { airPressure, radiation } from './siege.js'
+import { approachLane, columnSize, multipleRivals } from './column.js'
+import {
+  columnTarget,
+  objectives,
+  search,
+  harass,
+  protectMines,
+  reinforce,
+  supportingAttack,
+  waitForPartner,
+} from './objectives.js'
 import { RaidPlanner } from './raid.js'
 import { abilities } from './abilities.js'
 import { Recon } from './recon.js'
 import { diversify } from './technology.js'
-import { industry, produce, research } from './production.js'
+import { industry, openingRhinos, produce, research } from './production.js'
 import { site } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
@@ -37,6 +48,9 @@ export class Campaign {
   private airUntil = 0
   private checkCoast = 0
   private nextWave = 0
+  private reservePeak = 0
+  private lastGain = 0
+  private lastLane: { x: number; y: number } | undefined
   private readonly chasing = new Map<number, number>()
   private readonly wave = new Set<number>()
   private readonly waited = new Map<number, number>()
@@ -56,6 +70,9 @@ export class Campaign {
       airUntil: this.airUntil,
       checkCoast: this.checkCoast,
       nextWave: this.nextWave,
+      reservePeak: this.reservePeak,
+      lastGain: this.lastGain,
+      lastLane: this.lastLane ? [this.lastLane.x, this.lastLane.y] : null,
       chasing: [...this.chasing],
       wave: [...this.wave],
       waited: [...this.waited],
@@ -70,6 +87,17 @@ export class Campaign {
     this.airUntil = integer(raw.airUntil, 'airUntil')
     this.checkCoast = integer(raw.checkCoast ?? 0, 'checkCoast')
     this.nextWave = integer(raw.nextWave, 'nextWave')
+    this.reservePeak = integer(raw.reservePeak ?? 0, 'reservePeak')
+    this.lastGain = integer(raw.lastGain ?? 0, 'lastGain')
+    const lane = raw.lastLane
+    check(lane == null || Array.isArray(lane), 'INVALID_LANE')
+    this.lastLane =
+      lane == null
+        ? undefined
+        : {
+            x: integer(lane[0], 'x', 0, this.b.width - 1),
+            y: integer(lane[1], 'y', 0, this.b.tiles.length - 1),
+          }
     this.attempts.clear()
     const attempts = raw.attempts ?? []
     check(Array.isArray(attempts), 'INVALID_APPROACHES')
@@ -116,9 +144,9 @@ export class Campaign {
       this.yr &&
       ((h.faction === 'allies' && tick < 12000 && f.count('tank') < 4) ||
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
-    const researching = !rescue && this.yr && research(f)
     const ferry = !rescue && expedition(f, this.raid.carrier)
     const request = rescue ? {} : this.raid.step(f, holdVehicles)
+    const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
     if (!rescue) recallTransports(f)
     if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
     service(f, rescue)
@@ -170,7 +198,9 @@ export class Campaign {
     heroes(f, targets)
     intercept(f)
     loadCrews(f, tryEntry)
-    focusFire(f)
+    const fallout = radiation(f)
+    airPressure(f, targets, fallout)
+    focusFire(f, this.chasing)
     respond(f, this.chasing)
     if (h.faction === 'allies') garrison(f)
     defend(f)
@@ -180,9 +210,10 @@ export class Campaign {
     protectMines(f)
     reinforce(f, this.wave)
     if (
-      !this.yr ||
-      h.faction === 'yuri' ||
-      (h.faction === 'soviet' && f.count('tank') >= (tick < 14000 ? 7 : 6))
+      (tick < 18000 || f.armor.length >= columnSize(f) + 2 || !f.has('factory')) &&
+      (!this.yr ||
+        h.faction === 'yuri' ||
+        (h.faction === 'soviet' && f.count('tank') >= (tick < 14000 ? 7 : 6)))
     )
       harass(f, this.wave)
     // Keep both a Chronosphere landing and a shielded attack on the front.
@@ -245,15 +276,23 @@ export class Campaign {
         !assigned.has(r.id) &&
         (!land ? units[r.type]!.movement === 'air' || products[r.type]!.group === 'naval' : true),
     )
+    const desired = columnSize(f)
+    // A productive factory can keep building the next wave even after
+    // a raid takes the yard. Do not turn every third tank into a last stand.
+    const canReplace = f.factories > 0 && (f.mines.length > 0 || h.fundsPerPeriod > 0)
     const muster =
-      (allies || (this.yr && soviet)) &&
+      (allies || (this.yr && soviet) || (desired > 0 && f.armor.length >= 3)) &&
       land &&
-      (!!f.count('yard') || (f.factories > 0 && (f.miners.length > 0 || h.fundsPerPeriod > 0)))
+      (!!f.count('yard') || canReplace)
     // Count a fresh, local fighting group. A scout car, an empty Fortress, and
     // survivors of a previous wave cannot launch the next pair of Grizzlies.
     if (muster) for (const r of armor) if (urgent && f.near(r)) this.wave.delete(r.id)
     const lineTank = (r: Row) =>
-      tag(r.type, 'tank') || r.type === 'mgtk' || r.type === 'apoc' || r.type === 'ttnk'
+      tag(r.type, 'tank') ||
+      r.type === 'mgtk' ||
+      r.type === 'apoc' ||
+      r.type === 'ttnk' ||
+      r.type === 'tnkd'
     const largeGroup =
       available.filter((r) => lineTank(r) && !this.wave.has(r.id) && distance(r, home) <= 28 ** 2)
         .length >= 8
@@ -271,10 +310,21 @@ export class Campaign {
         products[r.type]!.group === 'vehicle' &&
         r.hp * 2 >= r.maxHp &&
         (lineTank(r) ||
+          // Yuri can field a Mastermind and two Gatlings before a
+          // single Light Tank. Neither gets the generic tank tag.
+          r.type === 'mind' ||
+          r.type === 'ytnk' ||
           tag(r.type, 'artillery') ||
           (tag(r.type, 'open') && (r.combat?.passengers ?? 0) >= 2)),
     )
     const strength = reserve.reduce((sum, r) => sum + score(r), 0)
+    // Track the high-water mark. The same tanks shuttling between guard
+    // duty and the rally point must not restart the wait for reinforcements.
+    if (line.length > this.reservePeak) {
+      this.reservePeak = line.length
+      this.lastGain = tick
+    }
+    const stalled = desired > 0 && tick - this.lastGain >= 3600
     const ratio = style === 'vanguard' ? 0.85 : style === 'marshal' ? 1.4 : allies ? 1.2 : 1
     const tanks = armor.length
     const rush =
@@ -288,9 +338,12 @@ export class Campaign {
         available.length >= 15 ||
         f.count('bomber') >= 2)
     const finish =
-      !f.count('yard') ||
-      (!!targets.length && tick > 14000 && !f.armedEnemies.some((r) => !f.profile[r.type]!.worker))
-    const broke = tick > 16000 && !h.queues.vehicle.length && h.credits < 300
+      (!f.count('yard') && !canReplace) ||
+      (!!targets.length &&
+        tick > 14000 &&
+        !f.armedEnemies.some((r) => !f.profile[r.type]!.worker) &&
+        f.starts.some((p) => f.visible(p) && distance(p, objective) < 22 ** 2))
+    const broke = tick > 16000 && !h.queues.vehicle.length && h.credits < 300 && !canReplace
     const rhinos = line.filter(lineTank).length
     // An early high-tech group with two front-line tanks can exploit
     // its lead while the enemy is still assembling the first column.
@@ -301,11 +354,33 @@ export class Campaign {
       line.length >= 4 &&
       rhinos >= 2 &&
       line.some((r) => ['mgtk', 'sref', 'apoc', 'ttnk'].includes(r.type))
+    const multiFront = multipleRivals(f)
+    const join = !groundThreats.length && line.length >= 4 && supportingAttack(f)
+    const firstStrike =
+      this.yr &&
+      soviet &&
+      land &&
+      tick < 14000 &&
+      !this.nextWave &&
+      line.filter((r) => r.type === 'htnk').length >= (multiFront ? 5 : openingRhinos(f))
+    // Four early Rhinos can win an isolated duel but rarely survive
+    // two neighbours' fire. Join a partner already attacking immediately.
+    const assemble =
+      this.yr &&
+      soviet &&
+      !this.nextWave &&
+      tick < 12000 &&
+      ((close && multiFront) || (f.teammates.length > 0 && f.starts.length >= 3))
     const ready =
-      spearhead ||
-      (allies
-        ? line.length >= (line.some((r) => tag(r.type, 'open')) ? 4 : 5)
-        : rhinos >= (style === 'vanguard' ? 4 : 5))
+      (!assemble || join || rhinos >= 6) &&
+      (firstStrike ||
+        spearhead ||
+        join ||
+        (allies
+          ? line.length >= (line.some((r) => tag(r.type, 'open')) ? 4 : 5)
+          : soviet
+            ? rhinos >= (style === 'vanguard' ? 4 : 5)
+            : line.length >= 4))
     const researching = h.queues.structure.some((job) => f.provides(job.type, 'tech'))
     const waitForTech =
       this.yr &&
@@ -316,8 +391,14 @@ export class Campaign {
     const attack = muster
       ? (!waitForTech &&
           ready &&
-          ((soviet && rhinos >= 5) || strength > defense * Math.max(1.1, ratio) || line.length >= 10)) ||
-        (tick > 24000 && (finish || broke) && (line.length >= 3 || !f.has('factory')))
+          (firstStrike ||
+            (join && strength * 1.5 > defense) ||
+            (soviet && rhinos >= 5) ||
+            strength > defense * Math.max(1.1, ratio) ||
+            line.length >= 10)) ||
+        (tick > 24000 &&
+          (finish || broke || (stalled && strength > defense)) &&
+          (line.length >= 3 || !f.has('factory')))
       : (!waitForTech && advantage) || finish || broke || (tick > 24000 && strength > 2000)
     const alive = new Set(my.map((r) => r.id))
     for (const id of this.wave) if (!alive.has(id)) this.wave.delete(id)
@@ -325,23 +406,37 @@ export class Campaign {
       if (!alive.has(id) || tick - start >= 600) this.waited.delete(id)
     if (
       tick >= this.nextWave &&
+      reserve.length > 0 &&
       attack &&
+      (!muster || finish || broke || stalled || line.length >= desired - (join ? 3 : 0)) &&
       !urgent &&
       (!muster || !groundThreats.length || line.length >= 8)
     ) {
+      const lane =
+        muster && line.length && !finish && !groundThreats.length
+          ? approachLane(f, line[0]!, firstStrike, this.lastLane, this.recon.cover.values())
+          : objective
+      if (line.length) this.lastLane = lane
       this.nextWave = tick + 600
+      this.reservePeak = 0
+      this.lastGain = tick
       // Keep a small picket against a third party's engineers and infantry.
-      const multiFront = !this.yr && f.starts.length >= 3 && !f.teammates.length
-      let hold = (allies || multiFront) && !finish && land ? 3 : 0
+      let hold = !finish && land ? (allies || multiFront ? 3 : f.teammates.length ? 2 : 0) : 0
+      let vehicles =
+        multiFront && !finish && line.length >= 5 ? Math.min(2, Math.floor(line.length / 5)) : 0
       for (const r of reserve) {
         if (muster && allies && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) continue
         if (hold && tag(r.type, 'basic') && f.near(r)) {
           hold--
           continue
         }
+        if (vehicles && line.includes(r) && lineTank(r)) {
+          vehicles--
+          continue
+        }
         this.wave.add(r.id)
         if (muster && line.includes(r)) {
-          const at = f.approach(r, objective, 6)
+          const at = f.approach(r, lane, 6)
           if (at) f.move(r, at, true)
         }
       }
@@ -360,10 +455,12 @@ export class Campaign {
             distance(r, objective) > 14 ** 2,
         )
         .sort((a, b) => distance(a, objective) - distance(b, objective))
+      waitForPartner(f, column, this.waited)
       if (column.length >= 4) {
         const middle = column[Math.floor(column.length / 2)]!
         for (const r of column) {
           if (
+            assigned.has(r.id) ||
             distance(r, home) <= 28 ** 2 ||
             distance(r, middle) < 14 ** 2 ||
             distance(r, objective) >= distance(middle, objective) ||
@@ -407,7 +504,11 @@ export class Campaign {
       }
       const scout =
         !targets.length && !target && tick > 9000 && f.visible(objective) ? search(f, r) : undefined
-      let at = f.approach(r, target ?? scout ?? objective, 6)
+      const shared =
+        !urgent && !target && !scout && this.lastLane
+          ? columnTarget(f, r, targets, this.lastLane, this.wave)
+          : undefined
+      let at = (shared && f.approach(r, shared, 6)) ?? f.approach(r, target ?? scout ?? objective, 6)
       // A crowded exit or a sealed objective can exhaust all route retries.
       // Move to open ground on the way instead of repeating the same long order.
       if (
@@ -482,7 +583,7 @@ export class Campaign {
       const launcher = enemies.find(
         (e) =>
           tag(e.type, 'artillery') &&
-          tag(e.type, 'manual-fire') &&
+          (tag(e.type, 'manual-fire') || (e.type === 'sref' && exposed(e))) &&
           distance(e, home) < 40 ** 2 &&
           canFire(f, r, e),
       )

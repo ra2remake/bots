@@ -29,9 +29,46 @@ function priority(f: Front, r: Row) {
   return d.group === 'infantry' ? 1 : 0
 }
 
+// Extend pursuit only for a local group. Let ordinary focus fire pick
+// among targets so a heavy tower in range still outranks a Prism Tank.
+function interceptors(f: Front, prisms: Row[]) {
+  const pursuit = new Map<number, number>()
+  const group = f.armor.filter(
+    (r) =>
+      !f.assigned.has(r.id) &&
+      !r.combat?.deployed &&
+      (f.tag(r.type, 'tank') || ['mgtk', 'ttnk', 'apoc', 'tnkd', 'dron'].includes(r.type)),
+  )
+  const towers = f.armedEnemies.filter((r) => priority(f, r) === 6)
+  const threats = prisms
+    .map((e) => ({
+      e,
+      active: f.attackers.has(e.id),
+      near: group.filter((r) => distance(r, e) <= 14 ** 2),
+    }))
+    .filter((t) => t.near.length || t.active)
+    .sort(
+      (a, b) => Number(b.active) - Number(a.active) || b.near.length - a.near.length || a.e.hp - b.e.hp,
+    )
+  for (const { e, near, active } of threats) {
+    const support = active ? group.filter((r) => distance(r, e) <= 20 ** 2) : near
+    const responders = support
+      .filter(
+        (r) => !pursuit.has(r.id) && canFire(f, r, e) && f.connected(f.units[r.type]!.movement, r, e),
+      )
+      .sort((a, b) => distance(a, e) - distance(b, e))
+    if (!active && responders.length < 3 && towers.some((t) => distance(t, e) < 9 ** 2)) continue
+    for (const r of responders.slice(0, 4)) {
+      if (!active && distance(r, e) > 11 ** 2 && responders.length < 2 && r.type !== 'dron') continue
+      pursuit.set(r.id, e.id)
+    }
+  }
+  return pursuit
+}
+
 // Count the guns already in range. Prefer overlapping fire on one wounded
 // target to chasing isolated stragglers of the same class.
-export function focusFire(f: Front) {
+export function focusFire(f: Front, chasing: Map<number, number>) {
   if (!f.enemies.length || !f.force.length) return
   const targets: {
     r: Row
@@ -47,6 +84,13 @@ export function focusFire(f: Front) {
       targets.push({ r, tier, box: f.products[r.type]!, support: 0, committed: 0, approaching: 0 })
   }
   if (!targets.length) return
+  const prisms = targets.filter((t) => t.r.type === 'sref' && f.armed(t.r))
+  const pursuit = prisms.length
+    ? interceptors(
+        f,
+        prisms.map((t) => t.r),
+      )
+    : undefined
   const line: { unit: Row; options: typeof targets }[] = []
   for (const unit of f.force) {
     const { type, id } = unit
@@ -77,13 +121,16 @@ export function focusFire(f: Front) {
     const options: typeof targets = []
     let top = 0
     for (const t of targets) {
-      const tier = t.tier + (preferred === t.box.group ? 10 : 0)
+      const counter = pursuit?.get(id) === t.r.id
+      const tier = t.tier + (preferred === t.box.group ? 10 : counter ? 0.5 : 0)
       if (tier < top) continue
       // A moving target can cross the edge of the engagement radius
       // several times while the turret is turning. Finish that approach.
       const already = order.kind === 'attack' && order.target === t.r.id
       const pressing = t.tier >= 5 && d.group === 'vehicle' && f.armor.length >= 3
-      const reach = range + margin + ((already || pressing) && !home && !deployed ? 1.5 : 0)
+      const reach = counter
+        ? 20
+        : range + margin + ((already || pressing) && !home && !deployed ? 1.5 : 0)
       if (
         Math.abs(t.r.x - unit.x) > reach + t.box.width ||
         Math.abs(t.r.y - unit.y) > reach + t.box.height
@@ -119,6 +166,7 @@ export function focusFire(f: Front) {
       (a, b) => strength(b) - strength(a) || a.r.hp - b.r.hp || a.r.id - b.r.id,
     )[0]!
     const aim = best.r
+    if (pursuit?.get(unit.id) === aim.id && f.near(unit)) chasing.set(unit.id, aim.id)
     f.assigned.add(unit.id)
     // Let a marching Mastermind defend itself. Chasing riflemen can
     // overload it before it reaches the armoured column.

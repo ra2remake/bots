@@ -3,9 +3,68 @@ import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { distance, type Front, type TryEntry } from './front.js'
 import { passage } from './routes.js'
+import { coverage, type Cover } from './column.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point }
 type Assignment = { site: number; until: number }
+
+// Keep the last few destinations even if the dog never gets close enough
+// to reveal them. A casualty must not send its replacement down the same
+// road. Remember charted sectors separately from current line of sight.
+function scoutGoal(f: Front, scout: Row, recent: Point[], chart: ReadonlySet<number>, sites: Site[]) {
+  const { b, starts, visible } = f
+  const movement = f.units[scout.type]!.movement
+  const friends = f.teammates.filter((r) => f.tag(r.type, 'scout'))
+  let best: Point | undefined,
+    score = -Infinity
+  const consider = (p: Point, value: number) => {
+    if (
+      p.x < 0 ||
+      p.y < 0 ||
+      p.x >= b.width ||
+      p.y >= b.tiles.length ||
+      visible(p) ||
+      !f.connected(movement, scout, p) ||
+      distance(p, scout) < 6 ** 2 ||
+      f.foundations().has(p.y * b.width + p.x)
+    )
+      return
+    let merit = value - Math.sqrt(distance(scout, p)) * 0.36
+    if (chart.has(sector(b.width, p))) merit -= 50
+    for (const q of recent) {
+      merit -= Math.max(0, 18 - Math.sqrt(distance(p, q))) * 3
+      // Two different goals may still lie on the same exposed road.
+      if (f.near(scout) && distance(q, f.home) > 16 ** 2) {
+        const dot = (p.x - f.home.x) * (q.x - f.home.x) + (p.y - f.home.y) * (q.y - f.home.y)
+        if (dot > 0 && dot * dot > 0.94 * distance(q, f.home) * distance(p, f.home)) merit -= 30
+      }
+    }
+    if (friends.some((r) => distance(p, r) < 12 ** 2)) merit -= 40
+    if (merit <= score) return
+    if (f.armedEnemies.some((r) => distance(p, r) < (f.profile[r.type]!.range + 3) ** 2)) merit -= 45
+    if (merit > score) {
+      best = p
+      score = merit
+    }
+  }
+  for (const p of starts) {
+    consider(p, 80)
+    for (const n of [10, 18])
+      for (const dx of [-1, 0, 1])
+        for (const dy of [-1, 0, 1])
+          if (dx || dy) consider({ x: p.x + dx * n, y: p.y + dy * n }, n === 10 ? 65 : 51)
+  }
+  for (const site of sites) consider(site.approach, 45)
+  // Sample deposits rather than iterating every cell of a large ore field.
+  for (let i = 0; i < b.minerals.length; i += Math.max(1, Math.ceil(b.minerals.length / 40)))
+    consider(b.minerals[i]!, 36)
+  if (score < 20)
+    for (let y = 4; y < b.tiles.length; y += 12)
+      for (let x = 4; x < b.width; x += 12) consider({ x, y }, 20)
+  return best
+}
+
+const sector = (width: number, p: Point) => Math.floor(p.y / 8) * width + Math.floor(p.x / 8)
 
 function survey(f: Front) {
   const { b, home, starts, products, tag, connected } = f
@@ -118,6 +177,9 @@ export class Recon {
   private readonly tasks = new Map<number, Assignment>()
   private readonly avoid = new Map<number, number>()
   private readonly surveyed = new Set<number>()
+  private readonly chart = new Set<number>()
+  private readonly recent: Point[] = []
+  readonly cover = new Map<number, Cover & { until: number }>()
   private runner = 0
   private nextScout = 0
   private nextGuard = 0
@@ -126,6 +188,9 @@ export class Recon {
       tasks: [...this.tasks].map(([id, a]) => [id, a.site, a.until]),
       avoid: [...this.avoid],
       surveyed: [...this.surveyed],
+      chart: [...this.chart],
+      recent: this.recent.map((p) => [p.x, p.y]),
+      cover: [...this.cover].map(([id, d]) => [id, d.at.x, d.at.y, d.range, d.weight, d.until]),
       runner: this.runner,
       nextScout: this.nextScout,
       nextGuard: this.nextGuard,
@@ -143,6 +208,28 @@ export class Recon {
     this.tasks.clear()
     this.avoid.clear()
     this.surveyed.clear()
+    this.chart.clear()
+    this.recent.length = 0
+    this.cover.clear()
+    const cover = data.cover ?? []
+    check(Array.isArray(cover) && cover.length <= 128, 'INVALID_COVER')
+    for (const entry of cover) {
+      check(Array.isArray(entry), 'INVALID_COVER')
+      this.cover.set(integer(entry[0], 'id', 1), {
+        at: { x: integer(entry[1], 'x'), y: integer(entry[2], 'y') },
+        range: integer(entry[3], 'range', 1),
+        weight: integer(entry[4], 'weight'),
+        until: integer(entry[5], 'until'),
+      })
+    }
+    const chart = data.chart ?? [],
+      recent = data.recent ?? []
+    check(Array.isArray(chart) && Array.isArray(recent) && recent.length <= 6, 'INVALID_SCOUT_MAP')
+    for (const cell of chart) this.chart.add(integer(cell, 'sector'))
+    for (const point of recent) {
+      check(Array.isArray(point), 'INVALID_SCOUT_POINT')
+      this.recent.push({ x: integer(point[0], 'x'), y: integer(point[1], 'y') })
+    }
     for (const a of data.tasks) {
       check(Array.isArray(a), 'INVALID_RECON_TASK')
       this.tasks.set(integer(a[0], 'crew', 1), {
@@ -181,6 +268,17 @@ export class Recon {
       ready,
     } = f
     const origin = JSON.stringify([home, ...starts])
+    // A lost scout's last sighting can still inform a flank. Clear any
+    // contact contradicted by fresh vision. Never issue orders by memory.
+    for (const [id, d] of this.cover) if (tick >= d.until || visible(d.at)) this.cover.delete(id)
+    if (!h.satellite)
+      for (const e of f.armedEnemies) {
+        const tower = products[e.type]!.group === 'defense'
+        if (!tower && !e.combat?.deployed) continue
+        const d = coverage(f, e)
+        if (d && (this.cover.size < 128 || this.cover.has(e.id)))
+          this.cover.set(e.id, { ...d, until: tick + (tower ? 12000 : 3000) })
+      }
     if (origin !== this.origin) this.sites = undefined
     this.origin = origin
     const sites = (this.sites ??= survey(f))
@@ -333,6 +431,31 @@ export class Recon {
       (oil || (h.credits > 1700 && (!f.threats.length || !!products[want.type]!.income)))
     const scout = find('infantry', 'scout')
     const dogs = my.filter((r) => tag(r.type, 'scout'))
+    if (tick % 90 === 0 && !h.satellite) {
+      for (let y = 4; y < b.tiles.length; y += 8)
+        for (let x = 4; x < b.width; x += 8) {
+          const key = sector(b.width, { x, y })
+          if (!this.chart.has(key) && visible({ x, y })) this.chart.add(key)
+        }
+    }
+    const explore = (r: Row) => {
+      const order = r.own!.order
+      if (
+        order.kind === 'move' &&
+        !r.own!.status?.pathBlocked &&
+        distance(order.destination, r) > 5 ** 2 &&
+        !visible(order.destination)
+      ) {
+        f.assigned.add(r.id)
+        return
+      }
+      if (order.kind === 'attack' || (!f.idle(r) && order.kind !== 'move')) return
+      const at = scoutGoal(f, r, this.recent, this.chart, available)
+      if (!at) return
+      this.recent.push(at)
+      if (this.recent.length > 6) this.recent.shift()
+      move(r, at)
+    }
     const danger = enemies.find((r) => near(r) && (tag(r.type, 'engineer') || tag(r.type, 'spy')))
     const unknown = starts.filter((p) => !visible(p) && f.connected('foot', home, p))
     const priority =
@@ -398,7 +521,7 @@ export class Recon {
         tick < this.nextScout &&
         !enemies.some((r) => f.armed(r) && distance(r, runner) < 8 ** 2)
       )
-        move(runner, priority)
+        explore(runner)
       else this.runner = 0
     } else this.runner = 0
     // A dog cannot bite the vehicle. Get to the exposed side of the yard
@@ -433,14 +556,8 @@ export class Recon {
         const order = dog.own!.order
         if (order.kind !== 'attack' || order.target !== danger.id)
           issue(dog, 'order:attack', { target: danger.id })
-      } else if (!i && !h.satellite && priority) {
-        move(dog, priority)
-      } else if (!i && !near(dog) && !h.satellite && f.idle(dog)) {
-        const at = starts[0]
-        if (!at) continue
-        // Uncover the rear and flanks instead of stopping on the yard.
-        const point = [...ring(at, 1, 1, 11)].find((p) => !visible(p) && f.connected('foot', dog, p))
-        if (point) move(dog, point)
+      } else if (!i && !h.satellite && (priority || !near(dog) || dogs.length > 1)) {
+        explore(dog)
       } else if (i && !near(dog)) move(dog, home)
     }
   }

@@ -1,0 +1,134 @@
+import { partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { distance, type Front } from './front.js'
+
+export type Cover = { at: Point; range: number; weight: number }
+
+// A partner in a four-pair melee can help the attack, but a third
+// party can still enter our base. Release the picket in the final duel.
+export function multipleRivals({ b, h, info, starts }: Front) {
+  if (starts.length < 2) return false
+  let first = 0
+  for (let player = 1; player <= b.starts.length; player++) {
+    if (partners(b.teams, info.player, player) || h.eliminatedPlayers.includes(player)) continue
+    if (first && !partners(b.teams, first, player)) return true
+    first = player
+  }
+  return false
+}
+
+export function coverage(f: Front, e: Row): Cover | undefined {
+  const d = f.profile[e.type]!
+  if (d.worker || e.combat?.missile || (!d.range && !e.combat?.passengers)) return
+  if (!e.combat?.passengers && !d.guns.some((id) => id && f.b.weapons[id]?.ground)) return
+  return {
+    at: f.center(e),
+    range: Math.ceil(Math.max(e.combat?.passengers ? 7 : 0, d.range)) + 2,
+    weight:
+      f.products[e.type]!.group === 'defense'
+        ? 36
+        : e.type === 'sref'
+          ? 23
+          : e.combat?.deployed
+            ? 18
+            : f.products[e.type]!.group === 'vehicle'
+              ? 10
+              : 4,
+  }
+}
+
+// Estimate exposure along a leg, not just at its destination. A gun can
+// cover the road even when the refinery behind it looks undefended.
+export function clearance(a: Point, b: Point, p: Point) {
+  const x = b.x - a.x,
+    y = b.y - a.y
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * x + (p.y - a.y) * y) / Math.max(1, x * x + y * y)))
+  return Math.hypot(p.x - a.x - t * x, p.y - a.y - t * y)
+}
+
+// One common waypoint per column. Normal pathfinding still handles
+// terrain and the advance mission persists until the bend is reached.
+export function approachLane(
+  f: Front,
+  lead: Row,
+  rush: boolean,
+  last: Point | undefined,
+  known: Iterable<Cover>,
+) {
+  const { home, objective, units, armedEnemies, starts } = f
+  const length = Math.sqrt(distance(home, objective))
+  if (length < 26 || !f.land) return objective
+  const defenses = [...known].filter((d) => !f.visible(d.at))
+  for (const e of armedEnemies) {
+    const d = coverage(f, e)
+    if (d && distance(home, e) < (length + 30) ** 2) defenses.push(d)
+  }
+  for (const h of f.h.hazards ?? [])
+    if (h.intensity && h.until > f.tick + 90) defenses.push({ at: h.at, range: h.range + 1, weight: 24 })
+  const target = starts
+    .filter((p) => distance(p, objective) <= 22 ** 2)
+    .sort((a, b) => distance(a, objective) - distance(b, objective))[0]
+  const other = starts.filter((p) => p !== target)
+  const probe = rush || (!!last && !f.visible(objective))
+  function cost(via: Point) {
+    let score = (Math.sqrt(distance(home, via)) + Math.sqrt(distance(via, objective)) - length) * 0.75
+    // A tank opens fire before reaching the building. Truncate the last
+    // leg so a tower on the far side does not penalise every lane equally.
+    const origin = via === objective ? home : via
+    const k = Math.min(1, 5 / Math.max(1, Math.sqrt(distance(origin, objective))))
+    const end = {
+      x: objective.x + (origin.x - objective.x) * k,
+      y: objective.y + (origin.y - objective.y) * k,
+    }
+    for (const { at, range, weight } of defenses) {
+      const gap =
+        via === objective
+          ? clearance(home, end, at)
+          : Math.min(clearance(home, via, at), clearance(via, end, at))
+      if (gap < range) score += weight * (1 - gap / range)
+    }
+    for (const p of other)
+      if (Math.min(clearance(home, via, p), clearance(via, objective, p)) < 16) score += 65
+    if (last && distance(last, via) < 16 ** 2) score += 10
+    return score
+  }
+  let best = objective,
+    score = cost(objective)
+  const x = (objective.x - home.x) / length,
+    y = (objective.y - home.y) / length
+  const side = f.info.player % 2 ? 1 : -1
+  // An attack-move aimed past the yard can meet the front garrison
+  // before turning at all. Bend early enough to clear its sight radius.
+  const width = rush ? Math.min(28, length * 0.43) : Math.min(23, length * 0.36)
+  const movement = units[lead.type]!.movement
+  if (probe) score += 28
+  if (score < 4) return best
+  for (const ahead of rush ? [0.48, 0.62] : [0.76, 0.55, 0.98, 1.12])
+    for (const sign of [side, -side]) {
+      const aim = {
+        x: Math.round(home.x + length * x * ahead - width * y * sign),
+        y: Math.round(home.y + length * y * ahead + width * x * sign),
+      }
+      let point: Point | undefined
+      for (let n = 0; n <= 4 && !point; n++)
+        for (const p of ring(aim, 1, 1, n)) {
+          if (!f.connected(movement, lead, p) || f.blocked().has(p.y * f.b.width + p.x)) continue
+          point = p
+          break
+        }
+      if (!point) continue
+      const value = cost(point)
+      if (value < score) {
+        best = point
+        score = value
+      }
+    }
+  return best
+}
+
+// Increase the fresh fighting group while replacement tanks are flowing.
+// A stalled factory or a long wait must not leave the last army at home.
+export function columnSize(f: Front) {
+  if (f.tick < 18000 || !f.land || !f.has('factory')) return 0
+  const growth = Math.min(7, 1 + Math.floor((f.tick - 18000) / 6000))
+  return 5 + growth + (f.style === 'marshal' ? 1 : f.style === 'vanguard' ? -1 : 0)
+}

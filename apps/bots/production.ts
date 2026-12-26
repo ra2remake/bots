@@ -1,6 +1,8 @@
 import { site, seaway, fortify } from './construction.js'
+import { type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
-import { economy, recycle } from './economy.js'
+import { abundantOre, economy, recycle } from './economy.js'
+import { counterBattery } from './siege.js'
 export { economy } from './economy.js'
 
 export type Requests = { infantry?: string; vehicle?: string }
@@ -12,10 +14,23 @@ function longApproach(f: Front) {
   return f.b.starts.length === 2 && f.starts.length === 1 && distance(f.starts[0]!, f.home) > 70 ** 2
 }
 
+// Waiting for another Rhino costs the element of surprise. Pay that
+// cost only with funds in hand and a confirmed line of defenders.
+export function openingRhinos(f: Front) {
+  if (f.tick >= 8500 || f.h.credits < 3000 || !f.has('tech') || !f.choices.includes('htnk')) return 4
+  const screen = f.armedEnemies.filter(
+    (r) =>
+      distance(r, f.objective) < 16 ** 2 &&
+      f.products[r.type]!.group === 'defense' &&
+      (r.combat?.passengers || f.profile[r.type]!.range >= 7),
+  )
+  return screen.length >= 2 ? 5 : 4
+}
+
 // A YR base can hold its first line with a bunker or deployed infantry.
 // Reserve the construction lane for the radar, its power and the lab. A
 // stalled mine, a locked tech level or a real attack releases the reserve.
-export function research(f: Front) {
+export function research(f: Front, raiding: boolean) {
   const { h, has, products } = f
   if (!has('factory') || !has('proc') || has('tech') || !f.count('yard') || f.threats.length >= 2)
     return false
@@ -25,16 +40,17 @@ export function research(f: Front) {
   const { workers, spare, stock, fields } = economy(f)
   if (!workers && !h.fundsPerPeriod) return false
   const pending = h.queues.structure[0]?.type
-  // A bonus harvester can launch in parallel with the first Rhino.
-  // With less than the radar, power and lab budget in hand, keep this
-  // option before committing to the laboratory.
+  // One early delivery cannot fund the radar, power, lab, four Rhinos
+  // and a home guard on several fronts. Start just the second refinery
+  // alongside the first tank in that case, never a three-miner opening.
+  const thinIncome = f.starts.length > 1 && h.harvested < 1600 && !h.fundsPerPeriod
   if (
     !radar &&
     !pending &&
     fields &&
     h.faction === 'soviet' &&
     workers === 1 &&
-    stock < 4200 &&
+    stock < (thinIncome ? 10500 : 4200) &&
     f.find('structure', 'proc') &&
     stock >= 1200
   )
@@ -49,28 +65,52 @@ export function research(f: Front) {
   const type = spare + products[next]!.power < 0 ? f.power : next
   if (!type) return false
   f.plan(type)
-  // Keep the structure lane on tech. Chrono miners carry a smaller load
-  // and can start in parallel as soon as the airfield is underway.
+  // One Chrono Miner's half loads may stall research. With several
+  // opponents the yard also has to fund a larger screen. Only use a
+  // parallel slot after the first tank, while the yard is tied up.
+  const multiple = f.starts.length > 1
+  const parallel =
+    (h.faction === 'allies' || (h.faction === 'soviet' && multiple)) &&
+    stock >= (multiple ? 4200 : 8500) &&
+    f.count('tank') > 0
   if (
     fields &&
     workers === 1 &&
     !f.threats.length &&
     pending === next &&
-    (radar || h.faction === 'allies')
+    ((!raiding && parallel) ||
+      (h.faction === 'allies' && (!raiding || stock < 4800) && (stock < 4200 || longApproach(f))))
   )
     f.plan(f.find('vehicle', 'miner'))
   return true
 }
 
 export function industry(f: Front) {
-  if (!f.has('tech') || f.h.credits < 900 || !f.has('power')) return
+  if (
+    !f.has('tech') ||
+    !f.has('power') ||
+    f.h.low ||
+    f.h.queues.structure.length ||
+    f.queue.has('structure')
+  )
+    return
   const upgrade = f.choices.find((id) =>
     ['purifier', 'discount', 'cloner'].some((key) => f.provides(id, key) && !f.has(key)),
   )
   if (!upgrade) return
-  const { workers, spare, fields } = economy(f)
+  const { workers, spare, fields, refineries } = economy(f)
+  const investment =
+    (f.provides(upgrade, 'purifier') || f.provides(upgrade, 'discount')) &&
+    workers >= 3 &&
+    f.h.harvested >= 2500 &&
+    !f.threats.length &&
+    (!f.land || f.armor.length >= (f.h.faction === 'soviet' ? 3 : 2)) &&
+    abundantOre(f, refineries)
+  if (f.h.credits < (investment ? 250 : 900)) return
+  if (fields && workers === 1 && f.find('structure', 'proc') && f.find('vehicle', 'miner')) return
   if (!workers && !f.h.fundsPerPeriod && f.h.credits < 3000) return
   if (
+    !investment &&
     fields &&
     f.find('vehicle', 'miner') &&
     f.h.credits < 6500 &&
@@ -145,6 +185,36 @@ export function produce(
   )
   const grow = yr && !oil && fields && factories && !danger && !bombardment && workers > 0 && workers < 3
   const catchUp = grow && tech && !buildingIncome && !h.low
+  // Prefer the bonus vehicle and retire only genuine surplus docks after
+  // rollout. A locked yard, an unattractive refund or a missing bonus
+  // still permits a truck order. Never count a slave mine as a free truck.
+  // Stock rules refund only 300 on a bonus refinery. The small premium
+  // buys a full tank production slot, it is not a cash saving.
+  const bonusMine =
+    refinery &&
+    miner &&
+    products[refinery]!.bonus === miner &&
+    products[refinery]!.sellable &&
+    !orphaned &&
+    (h.prices[refinery] ?? units[refinery]!.cost) -
+      (products[refinery]!.recycleValue ??
+        ((units[refinery]!.cost - units[miner]!.cost) * (f.b.refund ?? 50)) / 100) <=
+      (h.prices[miner] ?? units[miner]!.cost) + 0.5 * (units[find('vehicle', 'tank') ?? '']?.cost ?? 800)
+  const expandFleet = growAllied || (soviet && f.starts.length > 1 && tech)
+  const fleetGoal = growAllied && distantDuel && tech && armor.length >= 3 ? 6 : expandFleet ? 4 : 3
+  const investMine =
+    bonusMine &&
+    !researching &&
+    fields &&
+    !oil &&
+    !h.low &&
+    !danger &&
+    workers > 0 &&
+    workers < fleetGoal &&
+    !buildingIncome &&
+    !h.queues.vehicle.some((j) => j.type === miner) &&
+    (workers === 1 || ((tech || !yr) && (armor.length >= (soviet ? 2 : 1) || rich || tick >= 9500))) &&
+    (stock >= 400 || (workers < 3 && h.harvested >= 1200))
   const expand =
     !researching &&
     fields &&
@@ -156,10 +226,18 @@ export function produce(
     workers < (growAllied ? 5 : rich ? Math.max(incomeGoal[style], 4) : incomeGoal[style]) &&
     stock >= (workers < 2 ? 1000 : growAllied && workers < 5 ? 1200 : workers < 3 ? 1350 : 2300)
   const cannon = choices.find((id) => id === 'gtgcan')
-  const wantCannon =
-    !deferEmplacements &&
+  const firstCannon =
     cannon &&
-    stock >= (numbers(cannon) ? 3800 : danger ? 1800 : 2400) &&
+    !numbers(cannon) &&
+    !h.low &&
+    land &&
+    workers >= 2 &&
+    (tech || danger) &&
+    (armor.length >= 2 || danger || stock >= 2800)
+  const wantCannon =
+    (!deferEmplacements || (firstCannon && armor.length >= 3)) &&
+    cannon &&
+    stock >= (numbers(cannon) ? 3800 : firstCannon ? 450 : danger ? 1800 : 2400) &&
     numbers(cannon) < (rich ? 3 : 2)
       ? cannon
       : undefined
@@ -245,7 +323,7 @@ export function produce(
     !deferEmplacements && prism && !wantCannon && stock >= 1100 && numbers(prism) < (rich ? 3 : 2)
       ? prism
       : undefined
-  if (!oil) recycle(f, e)
+  const selling = !oil && recycle(f, e)
   // Each lane gets at most one purchase. The economy must come online
   // before ancillary production can consume the last construction funds.
   if (!has('power') || (h.low && h.blackout <= tick)) plan(power)
@@ -255,7 +333,19 @@ export function produce(
   if (!factories) plan(factory)
   if (factories && income) {
     let next: string | undefined
-    if (catchUp && (yuri || !miner) && workers < 2) next = refinery
+    const maintenance =
+      !count('depot') &&
+      land &&
+      workers >= 2 &&
+      !danger &&
+      armor.length >= 3 &&
+      (stock >= 850 || (stock >= 350 && armor.some((r) => r.hp * 4 < r.maxHp * 3))) &&
+      (!yr || tech) &&
+      (!soviet || count('tank') >= 4)
+    if (investMine && workers < 3) next = refinery
+    else if (catchUp && (yuri || !miner) && workers < 2) next = refinery
+    else if (maintenance && find('structure', 'depot')) next = find('structure', 'depot')
+    else if (investMine) next = refinery
     else if ((bombardment || ferry) && wantShips) next = naval
     else if (expand && (workers < 2 || (land && workers < 3 && stock > 1350 && !(growAllied && rich))))
       next = refinery
@@ -309,20 +399,47 @@ export function produce(
       wantCannon ??
       wantPrism ??
       (wantSupport ? support : wantStrike ? strike : undefined)
-    const pending = h.queues.defense[0]?.type ?? demand
+    const pending = h.queues.defense[0]?.type ?? (firstCannon && wantCannon && !air ? wantCannon : demand)
     const combined = (next ? products[next]!.power : 0) + (pending ? products[pending]!.power : 0)
     const reservePower =
       allies && tech && stock >= 1500 && (air || heavy || rich) ? (heavy ? 200 : 90) : 0
-    if (
-      needPower(next) ||
-      needPower(pending) ||
-      (spare + combined < reservePower && (rich || needAA || reservePower))
-    )
-      plan(power)
-    plan(next)
+    // A temporary second refinery can leave too little power for a
+    // third. Let the bonus roll out and the sale settle before deciding
+    // whether we actually have to pay for another power plant.
+    const boost = investMine && workers < 3 && next === refinery && !air
+    const settling =
+      boost &&
+      needPower(next) &&
+      e.refineries.length > 1 &&
+      (selling || e.refineries.some((r) => r.combat?.construction || r.own?.status?.bonusPending))
+    if (!settling) {
+      if (
+        needPower(next) ||
+        (!boost &&
+          (needPower(pending) || (spare + combined < reservePower && (rich || needAA || reservePower))))
+      )
+        plan(power)
+      plan(next)
+    }
   }
   if (!income && !oil && stock < 3000 && !danger) return
   if (oil && !income && stock < 1200 && !danger) return
+  // Four cheap corners are a better early screen against captures than
+  // waiting for an idle defense lane after all the high-tech purchases.
+  if (
+    allies &&
+    yr &&
+    factories &&
+    income &&
+    land &&
+    guards.length &&
+    !danger &&
+    !air &&
+    !h.low &&
+    stock >= (count('wall') ? 450 : 1000) &&
+    tick < 12000
+  )
+    fortify(f, true)
   // Don't split the last instalment between rockets, a second turret and
   // the lab. Retain the first tank and emergency anti-air response.
   if (researching && !danger && !bombardment) {
@@ -330,11 +447,20 @@ export function produce(
     // Once the radar has a slot, a sole miner cannot reliably pay for a
     // lab, power plant and tank on a tight opening. In that case invest
     // the parallel vehicle lane in one truck, never a third before tech.
-    if (grow && workers === 1 && stock < 5200 && !buildingIncome && (radar || stock < 3000)) plan(miner)
-    if (stock < 8500) {
-      const reserveMiner = distantDuel && allies && workers === 1 && !radar && miner
+    if (
+      grow &&
+      workers === 1 &&
+      stock < 5200 &&
+      !buildingIncome &&
+      (radar || stock < 3000) &&
+      (!bonusMine || (allies && stock < 2000 && !armor.length))
+    )
+      plan(miner)
+    if (stock < 8500 || (workers === 1 && stock < 13500)) {
+      const reserveMiner = (distantDuel || stock < 4200) && allies && workers === 1 && !radar && miner
       if (land && !reserveMiner) {
         if (!armor.length && stock >= 700) plan(tank)
+        else if (soviet && workers >= 2 && numbers(tank) < 4 && stock >= 350) plan(tank)
         else if (!distantDuel && stock >= 4000 && armor.length < 3) plan(tank)
       }
       return
@@ -344,7 +470,39 @@ export function produce(
   // Only hold the vehicle lane for a real incoming refinery and its bonus.
   const structure = f.queue.get('structure')
   const addingRefinery = buildingIncome || (!!structure && f.provides(structure, 'proc'))
-  if (catchUp && (!air || airCover) && miner) {
+  if (income && factories && (allies || soviet)) counterBattery(f)
+  // With a single income stream, splitting each load between four queues
+  // can leave the next bonus truck in production for several minutes.
+  // Protect the unpaid balance, keeping a screen and the first Rhino raid.
+  if (
+    yr &&
+    bonusMine &&
+    !danger &&
+    !bombardment &&
+    !oil &&
+    workers > 0 &&
+    workers < 3 &&
+    (addingRefinery ||
+      (investMine && e.refineries.length > 1) ||
+      (investMine && power && (structure === power || h.queues.structure[0]?.type === power)))
+  ) {
+    const job = h.queues.structure[0]
+    const mineCost = h.prices[refinery] ?? units[refinery]!.cost
+    const due = (job ? job.cost - job.paid : 0) + (buildingIncome ? 0 : mineCost)
+    if (stock < due + (workers === 1 ? 2200 : 800)) {
+      if (air && !airCover && stock >= 700 && !needPower(aa)) plan(aa)
+      const screenSize = soviet ? (tick >= 9000 ? 2 : 4) : workers
+      if (land && tank && stock >= 250) {
+        // Two active miners can cover a small shortfall before the
+        // refinery is complete. Leave the factory making front-line tanks.
+        const incoming = e.miners.length >= 2 && h.harvested >= 1200 ? 1000 : 0
+        const price = h.prices[tank] ?? units[tank]!.cost
+        if (armor.length < screenSize || (stock >= price && stock + incoming >= due + price)) plan(tank)
+      }
+      return
+    }
+  }
+  if (catchUp && (!air || airCover) && miner && !bonusMine) {
     if (
       !addingRefinery &&
       (distantDuel || workers === 1 || !armor.length || armor.length >= 2 || stock >= 1400)
@@ -358,7 +516,7 @@ export function produce(
     )
       return
   }
-  if (wantCannon && !numbers(wantCannon) && !needPower(wantCannon) && !air) plan(wantCannon)
+  if (wantCannon && !numbers(wantCannon) && !needPower(wantCannon) && (!air || airCover)) plan(wantCannon)
   if (needAA && stock >= 700 && !needPower(aa)) plan(aa)
   if (satellite && !needPower(satellite)) plan(satellite)
   if (gap && !needPower(gap)) plan(gap)
@@ -433,6 +591,8 @@ export function produce(
   if (soviet && (rush >= 2 || mass) && numbers('flakt') < 4 && choices.includes('flakt')) plan('flakt')
   if ((danger && troops < 3) || (orphaned && basic && stock >= units[basic]!.cost && troops < goal))
     plan(basic)
+  if (!danger && request.infantry && workers >= 3 && armor.length >= 3 && stock >= 350)
+    plan(request.infantry)
   if (!danger && stock > 800 && (!mobilize || stock >= 1800)) plan(request.infantry)
   const hero = choices.find((id) => ['tany', 'boris', 'yuripr'].includes(id) && !numbers(id))
   if (
@@ -546,12 +706,30 @@ export function produce(
     fields &&
     workers < 2 &&
     !addingRefinery &&
+    !bonusMine &&
     (!danger || armor.length >= 2) &&
     (stock > 900 || (workers === 1 && (armor.length >= 1 || tech) && h.harvested >= 1200))
   )
     plan(miner)
-  // Get a screen against approaching infantry, but do not keep replacing
-  // a lost flak track ahead of every Rhino.
+  // A plane seen over the enemy's own runway also sets the air alert.
+  // Do not answer a ground breakthrough with a string of Flak Tracks.
+  const armouredAttack =
+    soviet &&
+    land &&
+    threats.some(
+      (r) =>
+        products[r.type]!.group === 'vehicle' &&
+        units[r.type]!.movement !== 'air' &&
+        !tag(r.type, 'miner') &&
+        f.armed(r),
+    )
+  if (
+    armouredAttack &&
+    numbers(tank) < 3 &&
+    !bombardment &&
+    !f.armedEnemies.some((r) => units[r.type]!.movement === 'air' && f.near(r))
+  )
+    plan(tank)
   if (
     (bombardment && numbers(screen) < 2) ||
     (air && (allies ? heavy && numbers(screen) < 2 && count('tank') >= 3 : count('antiair') < 4)) ||
@@ -581,6 +759,7 @@ export function produce(
     !oil &&
     fields &&
     !danger &&
+    !bonusMine &&
     !addingRefinery
   )
     plan(miner)
@@ -590,7 +769,66 @@ export function produce(
     const heavy = numbers('htnk')
     plan(heavy >= 2 && numbers('tele') < Math.ceil(heavy / 3) ? 'tele' : 'htnk')
   }
-  if (yr && land && soviet && tech && numbers(tank) >= 2 && !numbers('apoc') && choices.includes('apoc'))
+  if (
+    yr &&
+    land &&
+    soviet &&
+    tank &&
+    numbers(tank) < openingRhinos(f) &&
+    (tick < 12000 || numbers(tank) < 2)
+  )
+    plan(tank)
+  if (!danger && request.vehicle && armor.length >= 3 && workers >= 3 && stock >= 450)
+    plan(request.vehicle)
+  if (soviet && tech && workers >= 2 && (!land || armor.length >= 2)) {
+    const relevant = (r: Row) => distance(r, f.objective) < 26 ** 2 || distance(r, f.home) < 30 ** 2
+    const prisms = f.enemies.filter((r) => r.type === 'sref' && !r.combat?.shield && relevant(r))
+    const batteries = f.armedEnemies.filter((r) => tag(r.type, 'antiair') && relevant(r))
+    const heavyAA = batteries.length >= 4
+    // A mobile escort can move away. Overlapping fixed AA makes
+    // replacement helicopters a poor investment.
+    const exposedPrism = prisms.some(
+      (p) =>
+        batteries.filter((g) => products[g.type]!.group === 'defense' && distance(g, p) < 10 ** 2)
+          .length < 2,
+    )
+    if (
+      choices.includes('zep') &&
+      !heavyAA &&
+      !danger &&
+      !numbers('zep') &&
+      (!prisms.length || numbers('schp')) &&
+      stock >= (workers >= 3 ? 750 : 2500) &&
+      (!land || numbers(tank) >= 3) &&
+      (numbers('schp') || tick > 14000 || stock >= 5500)
+    )
+      plan('zep')
+    if (
+      choices.includes('schp') &&
+      numbers('schp') < (exposedPrism && armor.length >= 6 ? 2 : 1) &&
+      (!heavyAA || exposedPrism) &&
+      stock >= (prisms.length ? 350 : 800) &&
+      (!danger || prisms.length)
+    )
+      plan('schp')
+  }
+  if (yr && land && soviet && tank && numbers(tank) < 5) plan(tank)
+  // A half-paid Apocalypse can occupy the factory through an entire
+  // counterattack. Keep the quicker replacement when under pressure.
+  if (
+    yr &&
+    land &&
+    soviet &&
+    tech &&
+    numbers(tank) >= 4 &&
+    (stock >= 900 ||
+      (!armouredAttack &&
+        !f.armedEnemies.some(
+          (r) => (r.type === 'sref' || r.type === 'bfrt') && distance(r, f.home) <= 38 ** 2,
+        ))) &&
+    !numbers('apoc') &&
+    choices.includes('apoc')
+  )
     plan('apoc')
   if (yr && land && soviet && tank && numbers(tank) < 6) plan(tank)
   if (land && f.sides.size > 1 && tank === 'htnk' && numbers(tank) < 5) plan(tank)
@@ -617,7 +855,16 @@ export function produce(
         plan(fortress)
       if (numbers(siege) < Math.max(2, Math.ceil(armor.length / 3))) plan(siege)
     }
-    if (soviet && tech && count('tank') >= 4 && !danger && stock > 1500 && !count('bomber')) plan(bomber)
+    if (
+      soviet &&
+      tech &&
+      count('tank') >= 4 &&
+      !danger &&
+      stock > 3500 &&
+      !count('bomber') &&
+      !f.armedEnemies.some((e) => tag(e.type, 'antiair') && distance(e, f.objective) < 20 ** 2)
+    )
+      plan(bomber)
     const besieged = threats.some((r) => tag(r.type, 'artillery'))
     if (
       soviet &&

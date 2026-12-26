@@ -90,10 +90,22 @@ function selectTarget(f: Front, role: Role, truck: string, from: Point = f.home)
   const ranked: { r: Row; score: number }[] = []
   for (const r of f.enemies) {
     let score = value(f, r, role)
-    if (!score || (role === 'spy' && !f.connected('foot', f.home, r))) continue
+    if (!score || (role === 'spy' && !f.connected('foot', from, r))) continue
+    if (role === 'engineer' || role === 'spy') {
+      const d = f.products[r.type]!
+      // Check actual entrances, not the mere presence of a wall at
+      // the base. An unguarded plant can still be open next to a sealed yard.
+      if (
+        ![...ring(r, d.width, d.height)].some(
+          (p) => f.connected('foot', p, p) && !f.foundations().has(p.y * f.b.width + p.x),
+        )
+      )
+        continue
+      if (f.teammates.some((u) => f.tag(u.type, role) && distance(u, r) < 7 ** 2)) continue
+    }
     for (const e of f.enemies) {
       if (e === r || distance(r, e) > 10 ** 2) continue
-      if (role === 'spy' && f.tag(e.type, 'detect-disguise')) score -= 85
+      if (role === 'spy' && f.tag(e.type, 'detect-disguise')) score -= distance(e, r) < 5 ** 2 ? 90 : 26
       if (role === 'engineer' && f.products[e.type]!.capturable) score += 5
       if (f.armed(e)) score -= role === 'spy' ? 3 : f.products[e.type]!.group === 'defense' ? 22 : 6
     }
@@ -123,6 +135,7 @@ function prepare(f: Front, hold: boolean): Raid | undefined {
     my.some((r) => r.type === id && f.near(r) && !f.assigned.has(r.id) && !r.combat?.passengers)
   const usable = (id: string) => have(id) || choices.includes(id)
   const missions: [Role, string][] = []
+  const trainedHero = have('tany') || h.queues.infantry.some((j) => j.type === 'tany')
   const ready =
     !hold ||
     (((h.credits >= 5000 && f.has('tech')) || (h.credits >= 12000 && f.has('radar'))) &&
@@ -132,26 +145,50 @@ function prepare(f: Front, hold: boolean): Raid | undefined {
       missions.push(['terror', 'htk'])
     const airlift = usable('shad') && (have('shad') || h.credits >= 4800) && crew(f, 'engineer')
     const commando =
-      have('tany') ||
-      h.queues.infantry.some((j) => j.type === 'tany') ||
-      (choices.includes('tany') && h.credits >= 4200 && !f.types.has('tany'))
+      trainedHero || (choices.includes('tany') && h.credits >= 4200 && !f.types.has('tany'))
     if (commando) {
       // Take an available IFV or bypass known flak by land. selectTarget
       // still requires a connected route and a free demolition position.
       const drive =
-        !have('shad') &&
-        (have('fv') || (f.land && f.enemies.some((e) => f.tag(e.type, 'antiair') && !e.combat?.disabled)))
+        (!have('shad') && have('fv')) ||
+        (f.land && f.enemies.some((e) => f.tag(e.type, 'antiair') && !e.combat?.disabled))
       const cars = drive ? ['fv', 'shad'] : ['shad', 'fv']
       for (const id of cars) if (usable(id)) missions.push(['tany', id])
     }
     if (airlift) missions.push(['engineer', 'shad'])
   }
-  if (crew(f, 'spy') && (ready || !usable('shad') || h.credits < 4800)) missions.push(['spy', ''])
-  if (!hold && crew(f, 'engineer')) {
+  const exposed =
+    f.armor.length >= 2 &&
+    (f.miners.length >= 2 || h.credits >= 2000) &&
+    (h.faction !== 'soviet' || f.tick >= 11000 || f.count('tank') >= 4)
+  if (crew(f, 'spy') && (ready || exposed || !usable('shad') || h.credits < 4800))
+    missions.push(['spy', ''])
+  if ((!hold || exposed) && crew(f, 'engineer')) {
     const car = ['fv', 'htk'].find(usable)
-    if (car) missions.push(['engineer', car])
+    if (car) {
+      const open = f.enemies.some(
+        (r) =>
+          f.tag(r.type, 'yard') &&
+          !f.rows.some((w) => w.owner === r.owner && f.tag(w.type, 'wall') && distance(w, r) < 7 ** 2),
+      )
+      if (
+        exposed &&
+        !missions.some(([role]) => role === 'tany' || role === 'terror') &&
+        !have('shad') &&
+        !have('spy') &&
+        h.credits < 4800 &&
+        (open || (have(car) && h.spyTech.includes('veteran-vehicle')))
+      )
+        missions.unshift(['engineer', car])
+      else missions.push(['engineer', car])
+    }
   }
+  const heroTransport = trainedHero && missions.some(([r]) => r === 'tany')
   for (const [role, vehicle] of missions) {
+    // A full airlift can be recalled just before a new demolition target
+    // opens. Recheck Tanya's route before training a whole replacement crew.
+    // Already available agents are still free to exploit an opening.
+    if (heroTransport && (role === 'spy' || role === 'engineer') && !have(role)) continue
     const r = selectTarget(f, role, vehicle)
     if (!r) continue
     return {
@@ -230,13 +267,16 @@ function infiltrate(f: Front, a: Raid, target: Row | undefined): Requests | unde
   if (!agent) return a.agent || !infantry ? undefined : { infantry }
   a.agent = agent.id
   assigned.add(agent.id)
-  if (!agent.own!.status?.disguise) {
+  const disguise = agent.own?.status?.disguise
+  if (!disguise || (target && disguise.owner !== target.owner)) {
     const model = enemies.find(
-      (r) => f.products[r.type]!.group === 'infantry' && r.owner === target?.owner,
+      (r) => f.products[r.type]!.group === 'infantry' && (!target || r.owner === target.owner),
     )
     if (model) issue(agent, 'order:disguise', { target: model.id })
   }
-  if (!target) move(agent, a)
+  const via = passage(f, 'foot', 'spy')(agent, a, agent)
+  if (!via) return undefined
+  if (!target || via !== a) move(agent, via)
   else if (!boarding(agent, target.id)) issue(agent, 'order:enter', { target: target.id })
   return {}
 }
@@ -267,10 +307,52 @@ function board(
   return infantry ? { infantry } : undefined
 }
 
+// A cancelled airlift can leave five engineers on the vehicle exit.
+// Move only idle crew blocking a loaded vehicle, never an assigned
+// repairman, an ally or a team already entering a target.
+function clearExit(f: Front, car: Row) {
+  if (!car.own?.status?.pathBlocked || !f.near(car)) return
+  const exits = [...ring(car, 1, 1, 4)].filter(
+    (p) => f.connected('foot', car, p) && !f.blocked().has(p.y * f.b.width + p.x),
+  )
+  for (const u of f.my) {
+    if (
+      !f.tag(u.type, 'engineer') ||
+      f.assigned.has(u.id) ||
+      !f.ready(u) ||
+      !f.idle(u) ||
+      distance(u, car) > 4
+    )
+      continue
+    const p = exits.sort((a, b) => distance(u, a) - distance(u, b)).shift()
+    if (p) f.move(u, p)
+  }
+}
+
 function deliver(f: Front, a: Raid, car: Row, target: Row | undefined) {
   const { tick, move, issue } = f
+  // A superweapon may have finished while Tanya was boarding.
+  // Re-evaluate once on departure, keeping the same opponent.
+  if (
+    !a.loaded &&
+    a.role === 'tany' &&
+    target &&
+    !f.tag(target.type, 'superweapon') &&
+    f.enemies.some(
+      (e) => e.owner === target!.owner && f.tag(e.type, 'superweapon') && value(f, e, a.role) > 0,
+    )
+  ) {
+    const alt = selectTarget(f, a.role, car.type, car)
+    if (alt && f.tag(alt.type, 'superweapon') && alt.owner === target.owner) {
+      target = alt
+      a.target = alt.id
+      a.x = alt.x
+      a.y = alt.y
+    }
+  }
   a.loaded = true
   const movement = f.units[car.type]!.movement
+  if (movement !== 'air') clearExit(f, car)
   // An advancing flak track may block the flight for a few seconds.
   // Give a full airlift one chance to re-approach without retraining it.
   const withdraw = () => {
@@ -385,7 +467,7 @@ export class RaidPlanner {
         tick < this.retry ||
         threats.length ||
         !f.has('factory') ||
-        h.credits < 1800 ||
+        h.credits < (f.miners.length >= 2 && f.armor.length >= 2 ? 500 : 1800) ||
         (!f.armor.length && h.credits < 5000) ||
         f.style === 'classic'
       )
@@ -410,7 +492,15 @@ export class RaidPlanner {
         } else if (car.combat?.passengers) assigned.delete(car.id)
       }
       this.raid = undefined
-      this.retry = tick + 1800
+      const switchToGround =
+        h.credits >= 5000 &&
+        a.role === 'engineer' &&
+        !a.dropped &&
+        a.regroupUntil &&
+        f.land &&
+        (h.queues.infantry.some((j) => j.type === 'tany') ||
+          my.some((r) => r.type === 'tany' && f.near(r)))
+      this.retry = tick + (switchToGround ? 15 : 1800)
       return {}
     }
     if (tick > a.until) return stop()
@@ -422,7 +512,9 @@ export class RaidPlanner {
       }
       return assault(f, a, a) ? {} : stop()
     }
-    if ((!a.loaded && threats.length >= 3) || (!car && a.carrier)) return stop()
+    const boardingHero =
+      a.role === 'tany' && car && my.some((r) => r.type === 'tany' && boarding(r, a.carrier))
+    if ((!a.loaded && threats.length >= 3 && !boardingHero) || (!car && a.carrier)) return stop()
     if (!a.loaded && (target ? !value(f, target, a.role) : f.visible(a))) {
       target = selectTarget(f, a.role, a.vehicle, car)
       if (!target) return stop()
@@ -431,7 +523,9 @@ export class RaidPlanner {
       a.y = target.y
     }
     if (a.role === 'spy') return infiltrate(f, a, target) ?? stop()
-    const infantry = crew(f, a.role)
+    // A queued unique hero is no longer in the available build list.
+    const infantry =
+      a.role === 'tany' && h.queues.infantry.some((j) => j.type === 'tany') ? 'tany' : crew(f, a.role)
     if (!a.vehicle) a.vehicle = car?.type ?? f.choices.find((id) => id === 'fv' || id === 'htk') ?? ''
     if (!a.vehicle) return stop()
     const capacity =
@@ -460,7 +554,11 @@ export class RaidPlanner {
         for (const unit of waiting.slice(0, capacity)) assigned.add(unit.id)
         return {
           vehicle: a.vehicle,
-          ...(waiting.length < capacity && infantry && h.credits >= 4800 ? { infantry } : {}),
+          ...(waiting.length < capacity &&
+          infantry &&
+          (h.credits >= 4800 || (capacity === 1 && h.credits >= 1100))
+            ? { infantry }
+            : {}),
         }
       }
       a.carrier = car.id

@@ -1,5 +1,12 @@
 import { island } from './islands.js'
-import { CELL, regions, ring, siteClear, wallLine } from '@ra2remake/engine/modules/tactics/api.js'
+import {
+  CELL,
+  footprint,
+  regions,
+  ring,
+  siteClear,
+  wallLine,
+} from '@ra2remake/engine/modules/tactics/api.js'
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, outlet, type Front } from './front.js'
@@ -368,6 +375,17 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
       : []
   const depots = proc ? my.filter((r) => tag(r.type, 'refinery')).map(center) : []
   const posts = proc && campaign && depots.length ? miningPosts(f, depots) : []
+  // On a tight opening, keep the bonus truck on a productive home field.
+  // A second district would tie up the power for the radar and lab. Let
+  // a genuine expansion post or a depleted first patch claim its own dock.
+  const bonus =
+    d.bonus &&
+    d.sellable &&
+    depots.length === 1 &&
+    !posts.length &&
+    f.miners.length < 3 &&
+    f.h.credits < 1500 &&
+    patches.some((p) => p.covered && p.known && p.value >= 80)
   if (proc && !patches.length) {
     let nearest = Infinity
     for (const p of b.minerals) {
@@ -411,7 +429,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           for (const patch of patches) {
             const cost =
               distance(at, patch.at) +
-              (patch.covered ? 170 : 0) -
+              (patch.covered && !bonus ? 170 : 0) -
               Math.min(50, patch.value / 3) +
               (patch.known ? 0 : 15)
             if (cost < value && connected(movement, at, patch.at)) {
@@ -419,7 +437,12 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
               field = patch.at
             }
           }
-          if (depots.some((q) => distance(q, at) < 8 ** 2)) value += 70
+          if (bonus && distance(depots[0]!, at) < 10 ** 2) value -= 125
+          else if (depots.some((q) => distance(q, at) < 8 ** 2)) value += 70
+          // A wide refinery at the edge of sight may overlap unseen
+          // buildings or fresh ore. Keep blind sites as a fallback.
+          if (depots.length && !f.h.satellite)
+            for (const cell of footprint(p, d)) if (!f.visible(cell)) value += 15
           value += distance(at, home) * 0.015
           if (posts.some((p) => distance(p, at) < 11 ** 2)) value -= 140
         }

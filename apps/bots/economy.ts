@@ -3,8 +3,12 @@ import { distance, type Front } from './front.js'
 
 export function economy(f: Front) {
   const { h, products, home, miners, factories } = f
-  const refineries = f.refineries.filter((r) => f.truckDepot(r.type))
-  const pending = refineries.filter((r) => r.combat?.construction && products[r.type]!.bonus).length
+  // A sale runs construction in reverse. The released power is real
+  // but there is no third truck about to spawn from the departing dock.
+  const refineries = f.refineries.filter((r) => f.truckDepot(r.type) && !r.combat?.construction?.reverse)
+  const pending = refineries.filter(
+    (r) => (r.combat?.construction || r.own?.status?.bonusPending) && products[r.type]!.bonus,
+  ).length
   const workers = miners.length + f.count('slave-mine') + pending
   const stock = h.credits
   const spare = h.supply - h.demand
@@ -14,6 +18,18 @@ export function economy(f: Front) {
 }
 
 type Economy = ReturnType<typeof economy>
+
+// A satellite can reveal an entire continent of ore. Only count resources
+// that can actually feed a local drop-off, and stop at a modest threshold.
+export function abundantOre(f: Front, depots: Row[]) {
+  let amount = 0
+  for (const p of f.h.fields) {
+    if (!depots.some((r) => distance(r, p) <= 22 ** 2 && f.connected('track', r, p))) continue
+    amount += p.amount * (p.kind === 'gem' ? 2 : 1)
+    if (amount >= 80) return true
+  }
+  return false
+}
 
 // Only the original, public ore coordinates are fixed. Do not retain
 // visibility, depletion or a depot's assignment between decisions.
@@ -162,6 +178,7 @@ export function recycle(f: Front, e: Economy) {
     )
     .sort((a, b) => cost(b) - cost(a) || b.id - a.id)[0]
   if (surplus) f.issue(surplus, 'order:sell')
+  return surplus
 }
 
 // Pick one sale at a time. The next decision sees the actual refund, the

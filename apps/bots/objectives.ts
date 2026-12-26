@@ -3,19 +3,144 @@ import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { canFire } from './defense.js'
 import { distance, type Front } from './front.js'
 
+function alliedColumn(f: Front) {
+  return f.teammates.filter(
+    (r) =>
+      f.products[r.type]!.group === 'vehicle' &&
+      f.armed(r) &&
+      f.units[r.type]!.movement !== 'air' &&
+      !f.tag(r.type, 'miner'),
+  )
+}
+
+export function supportingAttack(f: Front) {
+  if (!f.teammates.length || distance(f.home, f.objective) < 32 ** 2) return false
+  const near = alliedColumn(f).filter((r) => distance(r, f.objective) < 22 ** 2 && !f.near(r))
+  // A nearby allied base should not be mistaken for an offensive column.
+  return (
+    near.length >= 3 &&
+    !f.teammates.some((r) => f.profile[r.type]!.yard && distance(r, f.objective) < 24 ** 2)
+  )
+}
+
+// Vehicles reach the same bend several decisions apart. A small change
+// in the garrison at either base can otherwise send the tail of the
+// column in the opposite direction. Read our own orders only.
+export function columnTarget(
+  f: Front,
+  unit: Row,
+  sites: Row[],
+  turn: Point,
+  wave: ReadonlySet<number>,
+): Point | undefined {
+  if (
+    !f.teammates.length ||
+    f.starts.length < 2 ||
+    f.products[unit.type]!.group !== 'vehicle' ||
+    distance(unit, turn) >= 8 ** 2 ||
+    !wave.has(unit.id)
+  )
+    return
+  const leads: Point[] = []
+  for (const r of f.armor) {
+    if (r === unit || !wave.has(r.id) || distance(unit, r) >= 23 ** 2) continue
+    const mission = r.own!.status?.mission
+    if (mission?.kind !== 'advance' || distance(unit, mission.target) <= 16 ** 2) continue
+    const at = mission.target
+    if (
+      leads.some((p) => distance(p, at) < 4 ** 2) &&
+      (sites.some((s) => distance(s, at) < 5 ** 2) ||
+        f.starts.some((s) => distance(s, at) < 9 ** 2 && !f.visible(s)))
+    )
+      return at
+    leads.push(at)
+  }
+  // The first arrivals can join a nearby allied column instead of
+  // crossing the entire front to reach a marginally better target.
+  if (
+    distance(unit, f.objective) > 36 ** 2 &&
+    !f.teammates.some((r) => f.profile[r.type]!.yard && distance(r, unit) < 22 ** 2) &&
+    alliedColumn(f).filter((r) => distance(unit, r) < 18 ** 2).length >= 2
+  )
+    return sites.find((s) => distance(unit, s) < 32 ** 2)
+  return undefined
+}
+
+// Two columns taking different roads can run into the same garrison
+// several tanks apart. Let the lead vehicles wait outside contact for a
+// partner moving towards the same objective. Never wait for a home guard.
+export function waitForPartner(f: Front, column: Row[], waited: Map<number, number>) {
+  if (!f.teammates.length || column.length < 3 || distance(f.home, f.objective) < 48 ** 2) return
+  const gap = (r: Row) => distance(r, f.objective)
+  if (gap(column[0]!) > 27 ** 2) return
+  const front = column.filter((r) => gap(r) <= 27 ** 2 && !f.near(r) && !r.combat?.shield)
+  if (!front.length || front.some((r) => f.armedEnemies.some((e) => distance(r, e) <= 12 ** 2))) return
+  const since = Math.min(...front.map((r) => waited.get(r.id) ?? f.tick))
+  if (f.tick - since >= 240) return
+  const bases = f.teammates.filter((u) => f.profile[u.type]!.yard || f.profile[u.type]!.factory)
+  const allies = alliedColumn(f).filter(
+    (r) => gap(r) <= 43 ** 2 && !bases.some((p) => distance(p, r) < 19 ** 2),
+  )
+  if (allies.filter((r) => gap(r) <= 24 ** 2).length >= 2) return
+  const following = allies.filter((r) => gap(r) > 27 ** 2)
+  if (
+    following.length < 2 ||
+    (since === f.tick &&
+      !following.some((r) => r.combat?.moving && distance(r.combat.moving, f.objective) < gap(r)))
+  )
+    return
+  for (const r of front) {
+    waited.set(r.id, since)
+    if (!f.idle(r)) f.issue(r, 'order:stop')
+    else f.assigned.add(r.id)
+  }
+}
+
+// In a line of adjacent team starts, attacking the centre exposes both
+// flanks. Compare the wings before committing to an unseen start, but
+// leave a specific known target or a search after elimination alone.
+function teamFront(f: Front) {
+  const { starts, home, objective } = f
+  if (
+    !f.land ||
+    !f.teammates.length ||
+    starts.length < 2 ||
+    f.visible(objective) ||
+    !starts.some((p) => distance(p, objective) < 10 ** 2)
+  )
+    return
+  const support = alliedColumn(f)
+  function cost(p: Point) {
+    const adjacent = starts.filter((q) => distance(p, q) > 10 ** 2 && distance(p, q) < 36 ** 2).length
+    const covering = f.armedEnemies.filter(
+      (r) => distance(p, r) < 18 ** 2 && !f.profile[r.type]!.worker,
+    ).length
+    const help = support.filter((r) => distance(p, r) < 22 ** 2 && !f.near(r)).length
+    return (
+      Math.sqrt(distance(home, p)) + 12 * adjacent + Math.min(30, covering * 4) - Math.min(24, help * 6)
+    )
+  }
+  let score = cost(objective)
+  for (const p of starts) {
+    if (f.visible(p) || !f.connected('track', home, p)) continue
+    const value = cost(p)
+    if (value < score - 3) {
+      f.objective = p
+      score = value
+    }
+  }
+}
+
 // Do not steer the entire army at a remote captured derrick. Score a flank
 // by its production value and local opposition, not the global enemy count.
 export function objectives(f: Front) {
   const { enemies, home, units, profile, armedEnemies } = f
   const sites = enemies.filter((r) => profile[r.type]!.priority)
-  if (!sites.length) return []
-  const support = f.teammates.filter(
-    (r) =>
-      f.products[r.type]!.group === 'vehicle' &&
-      f.armed(r) &&
-      units[r.type]!.movement !== 'air' &&
-      !f.tag(r.type, 'miner'),
-  )
+  if (!sites.length) {
+    teamFront(f)
+    return []
+  }
+  const support = alliedColumn(f)
   // Index defenders by the nine-row bands they can threaten. Preserve
   // observation order for identical floating-point sums and target ties.
   const bands: { x: number; y: number; weight: number }[][] = []

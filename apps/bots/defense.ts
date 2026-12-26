@@ -178,6 +178,7 @@ export function respond(f: Front, chasing: Map<number, number>) {
   })
   for (const [id, target] of chasing) {
     const r = f.my.find((u) => u.id === id)
+    if (r && assigned.has(id) && f.enemies.some((e) => e.id === target && e.type === 'sref')) continue
     const order = r?.own?.order
     if (r && !assigned.has(id) && order?.kind === 'attack' && order.target === target) {
       if (contacts.some((e) => e.id === target && canFire(f, r, e))) {
@@ -410,6 +411,7 @@ export function crush(f: Front) {
           !e.combat?.shield &&
           !e.combat?.phasing &&
           !e.combat?.lifted &&
+          !e.combat?.leaping &&
           products[e.type]!.group === 'vehicle' &&
           units[e.type]!.movement !== 'air' &&
           !tag(e.type, 'omnicrusher') &&

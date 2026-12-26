@@ -338,12 +338,27 @@ export function front(
   }
   const armed = (r: Row) => !r.combat?.disabled && (profile[r.type]!.armed || !!r.combat?.passengers)
   const armedEnemies = enemies.filter(armed)
+  // A refinery stolen inside a hostile base is a raid, not a new home
+  // front. Local units can still fight there. Don't feed the enemy garrison
+  // every fresh tank one at a time or interrupt production at home.
+  const behindLines = (r: Row) =>
+    yards.length > 0 &&
+    !profile[r.type]!.yard &&
+    distance(home, r) > 28 ** 2 &&
+    starts.some((at) => distance(at, r) <= 22 ** 2) &&
+    enemies.some(
+      (e) =>
+        distance(e, r) <= 18 ** 2 &&
+        (profile[e.type]!.yard ||
+          profile[e.type]!.factory ||
+          (products[e.type]!.group === 'defense' && armed(e))),
+    )
   // A Chronosphere landing can bypass the perimeter and hit a remote reactor.
-  const assets = my.filter((r) => profile[r.type]!.asset)
+  const assets = my.filter((r) => profile[r.type]!.asset && !behindLines(r))
   const attackers = new Map<number, Row>()
   for (const { source, site } of h.attacks ?? []) {
     const hit = my.find((r) => r.id === site)
-    if (hit) attackers.set(source, hit)
+    if (hit && !behindLines(hit)) attackers.set(source, hit)
   }
   const atRisk = (r: Row) => assets.some((a) => distance(a, r) < 9 ** 2)
   const threats = enemies

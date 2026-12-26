@@ -46,11 +46,16 @@ const sky = new WeakMap<Front, Hazard[]>()
 export function passage(
   f: Front,
   movement: string,
-  mission: 'neutral' | 'engineer' | 'assault' = 'neutral',
+  mission: 'neutral' | 'engineer' | 'assault' | 'spy' = 'neutral',
 ) {
   const air = movement === 'air'
   const cache = air ? sky : ground
-  let zones = cache.get(f)
+  let zones =
+    mission === 'spy'
+      ? f.enemies
+          .filter((r) => f.tag(r.type, 'detect-disguise') && !r.combat?.disabled)
+          .map((r): Hazard => ({ at: r, radius: Math.max(4, f.products[r.type]!.sensors) }))
+      : cache.get(f)
   function obstruction(a: Point, b: Point, goal: Point) {
     const dx = b.x - a.x,
       dy = b.y - a.y

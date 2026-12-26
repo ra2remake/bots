@@ -150,7 +150,8 @@ export function service(f: Front, rescue: boolean) {
   if (rescue || h.faction !== 'allies' || cars.length || boarding || !f.has('factory')) return
   const combat = f.armor.filter((r) => !tag(r.type, 'ifv'))
   const needed = patients.some((r) => vehicle(r) && !assigned.has(r.id) && !tag(r.type, 'miner'))
-  if (!needed && (combat.length < 3 || h.credits < 2100)) return
+  const sustained = f.has('tech') && f.miners.length >= 3 && combat.length >= 3 && !f.threats.length
+  if (!needed && combat.length < 3) return
   if (f.threats.some(f.intruder)) return
   const car = my.find(
     (r) =>
@@ -162,7 +163,8 @@ export function service(f: Front, rescue: boolean) {
       near(r),
   )
   if (!car) {
-    if (h.credits >= 1500 && combat.length >= 3) f.plan(f.find('vehicle', 'ifv'))
+    if (combat.length >= 3 && h.credits >= (sustained ? 750 : needed ? 1500 : 2100))
+      f.plan(f.find('vehicle', 'ifv'))
     return
   }
   const crew = my.find(
@@ -174,7 +176,8 @@ export function service(f: Front, rescue: boolean) {
       near(r) &&
       connected(units[r.type]!.movement, r, car),
   )
-  if (!crew && (!f.find('infantry', 'engineer') || h.credits < 600)) return
+  if (!crew && (!f.find('infantry', 'engineer') || h.credits < (sustained ? 250 : needed ? 600 : 2100)))
+    return
   assigned.add(car.id)
   if (!f.idle(car)) issue(car, 'order:stop')
   if (crew) issue(crew, 'order:enter', { target: car.id })
