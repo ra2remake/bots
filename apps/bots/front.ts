@@ -11,6 +11,9 @@ export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) *
 export function validMatchup(b: Briefing, r: Row, target: Row) {
   if (r.combat?.leaping || target.combat?.leaping) return false
   const type = r.type
+  // A deployed Desolator can only sustain or fold its field. Leave it
+  // available to the radiation planner even during a transport raid.
+  if (r.combat?.deployed && b.units[type]!.tags.includes('desolator')) return false
   // The Drone has no fallback weapon when the host cannot be infested.
   if (
     type === 'dron' &&
