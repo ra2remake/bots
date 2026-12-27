@@ -1,5 +1,5 @@
 import { Campaign } from './bots/campaign.js'
-import { front, forces, sightIndex } from './bots/front.js'
+import { claimable, front, forces, sightIndex } from './bots/front.js'
 import type { Strategy } from './bots/roster.js'
 import {
   partners,
@@ -658,7 +658,7 @@ export class Bot {
     const crew = select('infantry', (id) => role(id, 'engineer'))
     const key = (p: Point) => p.x + p.y * b.width
     const sites = b.sites.filter(
-      (p) => products[p.type]!.group === 'civilian' && (!oilMode || products[p.type]!.income),
+      (p) => claimable(products[p.type]!) && (!oilMode || products[p.type]!.income),
     )
     const foot = engineer ? units[engineer.type]!.movement : crew ? units[crew]!.movement : 'foot'
     let destination: Point | undefined,

@@ -1,4 +1,4 @@
-import { building } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, nearest } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
@@ -59,8 +59,8 @@ export function miningPosts(f: Front, depots: Point[]) {
 const fireByFront = new WeakMap<Front, (at: Point, margin?: number) => boolean>()
 // Include the deployed weapon and any occupants. Mobile enemies need
 // room to close during construction and while the crew is on its way.
-export function groundFire(f: Front) {
-  const saved = fireByFront.get(f)
+export function groundFire(f: Front, foundation?: { width: number; height: number }) {
+  const saved = !foundation && fireByFront.get(f)
   if (saved) return saved
   const zones: { at: Point; range: number }[] = []
   for (const r of f.enemies) {
@@ -68,11 +68,13 @@ export function groundFire(f: Front) {
     if (r.combat?.disabled || profile.worker) continue
     const d = f.products[r.type]!
     const range = r.combat?.passengers ? Math.max(6, profile.range) : profile.range
-    if (range) zones.push({ at: f.center(r), range: range + (building(d) ? 1 : 3) })
+    if (range) zones.push({ at: f.center(r), range: range + (foundation ? 0 : building(d) ? 1 : 3) })
   }
   const unsafe = (at: Point, margin = 0) =>
-    zones.some((z) => distance(at, z.at) <= (z.range + margin) ** 2)
-  fireByFront.set(f, unsafe)
+    zones.some(
+      (z) => distance(foundation ? nearest(z.at, at, foundation) : at, z.at) <= (z.range + margin) ** 2,
+    )
+  if (!foundation) fireByFront.set(f, unsafe)
   return unsafe
 }
 

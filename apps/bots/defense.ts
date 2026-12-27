@@ -3,6 +3,49 @@ import { airReach, distance, overWater, validMatchup, type Front, type TryEntry 
 import { groundFire } from './geography.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 
+// Give a forward bunker its first two rifles before filling spare power
+// slots. A blackout still takes precedence, and troops en route count.
+export function staffBunker(f: Front) {
+  if (!f.contested || f.h.low || !f.has('barracks')) return false
+  for (const host of f.my) {
+    if (host.type !== 'nabnkr' || !f.ready(host) || distance(host, f.home) > 15 ** 2) continue
+    let needed = 2 - (host.combat?.passengers ?? 0)
+    if (needed <= 0) continue
+    let available = 0
+    for (const r of f.force) {
+      if (!f.tag(r.type, 'occupy')) continue
+      const m = r.own!.status?.mission
+      if (m?.kind === 'enter') {
+        if (m.target === host.id) needed--
+      } else if (
+        !f.assigned.has(r.id) &&
+        !r.own!.controllers &&
+        distance(r, host) <= 17 ** 2 &&
+        f.connected('foot', r, host)
+      )
+        available++
+    }
+    if (needed <= 0) continue
+    if (available >= needed) return true
+    const basic = f.find('infantry', 'basic')
+    if (
+      basic &&
+      f.h.credits >= 600 &&
+      f.tag(basic, 'occupy') &&
+      f.count('occupy') < 5 &&
+      f.my.some(
+        (r) =>
+          f.provides(r.type, 'barracks') && distance(r, host) <= 19 ** 2 && f.connected('foot', r, host),
+      )
+    ) {
+      f.plan(basic)
+      return true
+    }
+    if (available) return true
+  }
+  return false
+}
+
 // A passenger is absent from the unit list once aboard. Reserve the space
 // for units still walking to the door, including orders from the last tick.
 export function loadCrews(f: Front, tryEntry: TryEntry) {
@@ -96,7 +139,8 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
             r.own!.status?.mission?.kind === 'enter'
           )
             return false
-          if (distance(r, host) > (vehicle ? 10 : shelter ? 22 : 12) ** 2) return false
+          const reach = vehicle ? 10 : shelter ? 22 : f.contested && host.type === 'nabnkr' ? 17 : 12
+          if (distance(r, host) > reach ** 2) return false
           if (shelter && (r.combat?.deployed || !f.idle(r) || groundFire(f)(host))) return false
           if (bunker) return products[r.type]!.group === 'vehicle' && tag(r.type, 'antiair')
           if (ifv) return r.type === 'snipe'
@@ -223,7 +267,15 @@ export function respond(f: Front, chasing: Map<number, number>) {
   const { threats, attackers, units, products, assigned, tag } = f
   const contacts = threats.filter((r) => {
     const site = attackers.get(r.id)
-    return site && !products[r.type]!.marine && distance(r, site) <= 24 ** 2
+    // A departing helicopter firing on a picket must not lead the
+    // ground reserve back through the pass. Protect production and
+    // the yard even when the attacker has stand-off range.
+    return (
+      site &&
+      !products[r.type]!.marine &&
+      distance(r, site) <= 24 ** 2 &&
+      (!f.beyondLine(r) || f.defendSite(site))
+    )
   })
   for (const [id, target] of chasing) {
     const r = f.my.find((u) => u.id === id)
@@ -363,7 +415,9 @@ export function intercept(f: Front) {
       }
     }
     const target =
-      bomber && (flying || tag(r.type, 'antiair')) && canFire(f, r, bomber)
+      bomber &&
+      (flying || (tag(r.type, 'antiair') && (!f.beyondLine(bomber) || distance(r, bomber) <= 8 ** 2))) &&
+      canFire(f, r, bomber)
         ? bomber
         : artillery && flying && canFire(f, r, artillery)
           ? artillery
@@ -559,9 +613,14 @@ export function holdLine(f: Front, r: Row) {
     f.issue(r, 'order:attack', { target: victim.id })
     return
   }
+  const mission = r.own!.status?.mission
+  if (f.contested && mission?.kind === 'advance' && f.beyondLine(mission.target)) {
+    f.issue(r, 'order:stop')
+    return
+  }
   if (!f.idle(r)) return
   if (!first) {
-    if (!f.near(r)) {
+    if (!f.near(r) || (f.contested && f.beyondLine(r))) {
       const at = f.approach(r, home)
       if (at) f.move(r, at)
     } else f.stage(r)
@@ -584,12 +643,14 @@ export function holdLine(f: Front, r: Row) {
     y: Math.round(home.y + depth * dy + flank * dx),
   }
   if (distance(r, aim) < 3 ** 2 || distance(r, first) < (range + 1) ** 2) return
+  const local = f.contested && distance(home, r) <= 14 ** 2 ? f.shortRoute(r) : undefined
   for (let n = 0; n <= 3; n++)
     for (const at of ring(aim, 1, 1, n)) {
       const key = at.y * f.b.width + at.x
-      if (!f.connected(units[r.type]!.movement, r, at) || f.blocked().has(key)) continue
+      if (!f.connected(units[r.type]!.movement, r, at) || f.blocked().has(key) || (local && !local(at)))
+        continue
       f.blocked().add(key)
-      f.move(r, at, true)
+      f.move(r, at, !f.contested)
       return
     }
 }

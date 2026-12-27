@@ -3,38 +3,87 @@ import {
   building,
   CELL,
   footprint,
+  nearest,
   neighbors,
-  regions,
   ring,
   siteClear,
   wallLine,
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, outlet, type Front } from './front.js'
+import { distance, localReach, outlet, type Front } from './front.js'
 import { alliedFront, deposits, groundFire, miningPosts } from './geography.js'
 
-// Only trace a land approach when the direct line crosses water or a
-// cliff. A bridge can put the entrance on the opposite side of a base.
-function approachFrom(f: Front, base: Point, enemy: Point) {
+// Measure the road across the direction of travel, including height
+// differences at ramps. A pass may sit right on an unobstructed line.
+function bottleneck(path: Point[], pass: (a: Point, b: Point) => boolean) {
+  let narrowest = 5,
+    gate: Point | undefined
+  for (let i = 5; i < Math.min(18, path.length - 1); i++) {
+    const p = path[i]!,
+      a = path[i - 2]!,
+      b = path[Math.min(path.length - 1, i + 2)]!
+    const dx = Math.abs(b.y - a.y) > Math.abs(b.x - a.x) ? 1 : 0,
+      dy = 1 - dx
+    const edge = (side: number) => {
+      let n = 0,
+        last = p
+      while (n < narrowest) {
+        const q = { x: last.x + side * dx, y: last.y + side * dy }
+        if (!pass(last, q)) break
+        last = q
+        n++
+      }
+      return n
+    }
+    const left = edge(-1),
+      right = edge(1)
+    if (1 + left + right >= narrowest) continue
+    narrowest = 1 + left + right
+    const offset = (right - left) / 2
+    gate = { x: p.x + dx * offset, y: p.y + dy * offset }
+  }
+  return gate
+}
+
+type Approach = { entrance: Point; gate?: Point | undefined }
+
+// Only trace a detour when the direct line crosses water or a cliff.
+// A bridge can put the entrance on the opposite side of a base.
+function approachFrom(f: Front, base: Point, enemy: Point): Approach {
   const { width, tiles, levels, diagonal } = f.b
   const move = f.connected('track', base, enemy) ? 'track' : 'foot'
   const zone = f.zones(move).at,
     area = zone(base)
-  if (!area || zone(enemy) !== area) return enemy
+  if (!area || zone(enemy) !== area) return { entrance: enemy }
   const level = (p: Point) => parseInt(levels?.[p.y]?.[p.x] ?? '0', 32)
   const pass = (a: Point, b: Point) => zone(b) === area && Math.abs(level(a) - level(b)) <= 1
   const n = Math.max(Math.abs(base.x - enemy.x), Math.abs(base.y - enemy.y))
+  const step = (a: Point, b: Point, direct = false) => {
+    if (!pass(a, b)) return false
+    if (a.x === b.x || a.y === b.y) return true
+    const x = { x: b.x, y: a.y },
+      y = { x: a.x, y: b.y }
+    // Approximate the bearing to distant bases as before. At a nearby
+    // ramp we need the actual crossing, so both side cells must be open.
+    if (!f.contested) return direct || pass(a, x) || pass(a, y)
+    return !!zone(x) && !!zone(y)
+  }
+  // A distant spawn offers many routes. Do not commit both guns to
+  // one narrow turn chosen by an arbitrary shortest path.
+  const path = [base]
+  const gate = () => (f.contested ? bottleneck(path, pass) : undefined)
   let last = base
   for (let i = 1; i <= n; i++) {
     const p = {
       x: Math.round(base.x + ((enemy.x - base.x) * i) / n),
       y: Math.round(base.y + ((enemy.y - base.y) * i) / n),
     }
-    if (!pass(last, p)) break
+    if (!step(last, p, true)) break
+    if (i <= 19) path.push(p)
     last = p
   }
-  if (last.x === enemy.x && last.y === enemy.y) return enemy
+  if (last.x === enemy.x && last.y === enemy.y) return { entrance: enemy, gate: gate() }
   const key = (p: Point) => p.y * width + p.x
   const point = (k: number) => ({ x: k % width, y: Math.floor(k / width) })
   const steps = diagonal ? ([...neighbors, [1, 1], [-1, 1], [-1, -1], [1, -1]] as const) : neighbors
@@ -49,22 +98,25 @@ function approachFrom(f: Front, base: Point, enemy: Point) {
     for (const [dx, dy] of steps) {
       const next = { x: p.x + dx, y: p.y + dy },
         j = key(next)
-      if (prev[j] !== -1 || !pass(p, next)) continue
-      if (dx && dy && !pass(p, { x: next.x, y: p.y }) && !pass(p, { x: p.x, y: next.y })) continue
+      if (prev[j] !== -1 || !step(p, next)) continue
       prev[j] = k
       queue.push(j)
     }
   }
-  if (prev[goal] === -1) return enemy
-  let approach = enemy
-  for (let i = goal; i !== start; i = prev[i]!) {
-    const p = point(i)
-    if (distance(p, base) >= 8 ** 2) approach = p
+  if (prev[goal] === -1) return { entrance: enemy }
+  path.length = 0
+  for (let i = goal; i !== start; i = prev[i]!) path.push(point(i))
+  path.push(base)
+  path.reverse()
+  return {
+    entrance: path.find((p) => distance(p, base) >= 8 ** 2) ?? enemy,
+    gate: gate(),
   }
-  return approach
 }
 
-function defenseAim(f: Front, type: string) {
+type Aim = Point & { gate?: Point; range?: number }
+
+function defenseAim(f: Front, type: string): Aim {
   const { my, tag, enemies, products, units, home, objective, center } = f
   const incoming =
     enemies
@@ -90,6 +142,7 @@ function defenseAim(f: Front, type: string) {
   }
   const mine =
     incoming !== objective &&
+    !f.beyondLine(incoming) &&
     my.find(
       (a) =>
         tag(a.type, 'refinery') &&
@@ -97,10 +150,34 @@ function defenseAim(f: Front, type: string) {
         !guards.some((g) => distance(g, center(a)) < 5 ** 2),
     )
   const base = mine ? center(mine) : home
-  const route = f.connected('foot', base, incoming)
-    ? incoming
-    : (f.starts.find((p) => f.connected('foot', base, p)) ?? incoming)
-  const entrance = approachFrom(f, base, route)
+  // The scouting objective rotates between opponents. Keep watching a
+  // nearby neighbour unless a real attack has reached another perimeter.
+  const rival = f.starts.find((p) => f.connected('foot', base, p))
+  const goal =
+    !mine &&
+    f.contested &&
+    rival &&
+    (incoming === objective ||
+      f.beyondLine(incoming) ||
+      distance(rival, incoming) < distance(rival, base))
+      ? rival
+      : incoming
+  const route = f.connected('foot', base, goal) ? goal : (rival ?? goal)
+  const { entrance, gate } = approachFrom(f, base, route)
+  if (gate && !mine && type !== 'gtgcan') {
+    const range = tag(type, 'open') ? 6 : f.profile[type]!.range
+    // The first two guns can cross fire on the road. Let later guns
+    // cover the rest of the base and any exposed mining posts.
+    const covered = guards.filter(
+      (r) =>
+        products[r.type]!.group === 'defense' &&
+        distance(center(r), gate) <= (tag(r.type, 'open') ? 6 : f.profile[r.type]!.range) ** 2,
+    )
+    if (range && covered.length < 2) {
+      const scale = Math.min(0.65, (range - 1) / Math.max(1, Math.sqrt(distance(base, gate))))
+      return { x: gate.x + (base.x - gate.x) * scale, y: gate.y + (base.y - gate.y) * scale, gate, range }
+    }
+  }
   const length = Math.max(1, Math.sqrt(distance(entrance, base)))
   const radius =
     type === 'gtgcan' ? 3 : mine ? 4 : entrance !== route ? 6 : Math.min(7, Math.max(3, length - 7))
@@ -189,28 +266,18 @@ function factoryAccess(f: Front, type: string) {
   const movement = b.units[f.find('vehicle', 'tank') ?? '']?.movement ?? 'track'
   function open(gate: Point, site?: Point, spans?: ReadonlySet<number>, field?: Point) {
     if (gate.x < 0 || gate.y < 0 || gate.x >= b.width || gate.y >= b.tiles.length) return false
-    const left = Math.max(0, gate.x - radius),
-      top = Math.max(0, gate.y - radius)
-    const crop = (rows: readonly string[]) =>
-      rows.slice(top, gate.y + radius + 1).map((row) => row.slice(left, gate.x + radius + 1))
-    const tiles = crop(b.tiles)
-    const width = tiles[0]!.length
-    const blocked = new Set<number>()
-    for (let y = 0; y < tiles.length; y++)
-      for (let x = 0; x < width; x++) {
-        const i = left + x,
-          j = top + y
-        if (
-          fixed.has(j * b.width + i) ||
-          spans?.has(j * b.width + i) ||
-          (site && i >= site.x && i < site.x + d.width && j >= site.y && j < site.y + d.height)
-        )
-          blocked.add(y * width + x)
-      }
-    const from = { x: gate.x - left, y: gate.y - top }
-    const connected = regions(tiles, b.terrain, b.levels && crop(b.levels), movement, b.diagonal, blocked)
-    if (field) return connected(from, { x: field.x - left, y: field.y - top })
-    for (const p of ring(from, 1, 1, radius)) if (connected(from, p)) return true
+    const reachable = localReach(
+      b,
+      gate,
+      movement,
+      radius,
+      (x, y) =>
+        fixed.has(y * b.width + x) ||
+        !!spans?.has(y * b.width + x) ||
+        !!(site && x >= site.x && x < site.x + d.width && y >= site.y && y < site.y + d.height),
+    )
+    if (field) return reachable(field)
+    for (const p of ring(gate, 1, 1, radius)) if (reachable(p)) return true
     return false
   }
   const active = gates.filter((at) => open(at))
@@ -593,14 +660,33 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
   const bunker = campaign && d.group === 'defense' && tag(type, 'open')
   const crew = bunker ? my.filter((r) => tag(r.type, 'occupy')) : []
   const dock = d.producers.includes('naval') && campaign ? seaway(f, true) : undefined
-  const unsafe = campaign && (bunker || dock || proc) ? groundFire(f) : undefined
+  // Reserve building reach for a gun before the defence queue opens.
+  // A rear power plant can otherwise put every site at the pass out of
+  // bounds. Never take the bonus for an exposed first generator.
+  const opening =
+    campaign &&
+    f.contested &&
+    !f.has('proc') &&
+    ((d.power > 0 && !f.has('power')) || (d.provides.includes('barracks') && !f.has('barracks')))
+  const rival = opening && f.starts.find((p) => connected('foot', home, p))
+  const gate = rival && approachFrom(f, home, rival).gate
+  const extend =
+    gate &&
+    distance(gate, home) > 9 ** 2 &&
+    !anchors.some((r) => distance(nearest(gate, r, products[r.type]!), gate) <= 9 ** 2)
+      ? gate
+      : undefined
   // Generic scenarios historically aim every defense-lane item at the
   // objective, including strategic weapons. Keep archived bot inputs stable.
   const defense =
     d.group === 'defense' &&
     (!campaign ||
       (!tag(type, 'superweapon') && !tag(type, 'cloner') && !tag(type, 'satellite') && !tag(type, 'gap')))
-  let aim = defense ? (campaign ? defenseAim(f, type) : objective) : home
+  let aim: Aim = defense ? (campaign ? defenseAim(f, type) : objective) : home
+  // At a choke, measure to the nearest edge of the bunker. A mobile
+  // unit outside firing range on the far bank need not displace it.
+  const gateFire = (bunker && aim.gate) || extend ? groundFire(f, d) : undefined
+  const unsafe = !gateFire && campaign && (bunker || dock || proc) ? groundFire(f) : undefined
   const movement = units[d.bonus]?.movement ?? units[d.deploy]?.movement ?? 'track'
   const patches =
     proc && campaign
@@ -647,15 +733,29 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
         const p = { x, y }
         if (!siteClear(b, d, units[type]!.movement, p, busy)) continue
         const at = { x: x + Math.floor(d.width / 2), y: y + Math.floor(d.height / 2) }
-        const exposed = unsafe?.(at, 1.5)
+        const exposed = gateFire ? gateFire(p, 0.5) : unsafe?.(at, 1.5)
         if (
           bunker &&
           (exposed ||
-            (crew.length && !crew.some((u) => distance(u, at) <= 11 ** 2 && connected('foot', u, at))))
+            (crew.length &&
+              !crew.some(
+                (u) => distance(u, at) <= (aim.gate ? 15 : 11) ** 2 && connected('foot', u, at),
+              )))
         )
           continue
         if (dock && !dock(at)) continue
         let value = distance(at, aim)
+        if (extend && distance(nearest(extend, p, d), extend) > 9 ** 2) value += 80
+        if (aim.gate && aim.range) {
+          const gap = distance(at, aim.gate)
+          // During a rush an unmanned bunker behind the yard cannot
+          // help. Buy a live gun if there is no safe site on the road.
+          if (bunker && f.contested && !f.h.queues.defense.length && gap > (aim.range + 1) ** 2) continue
+          // Pay for a slightly tighter layout to bring the actual pass
+          // into range, but keep the choke itself open for our columns.
+          if (gap > aim.range ** 2) value += 90 + gap - aim.range ** 2
+          if (gap < (bunker ? 3 : 2) ** 2) value += 150
+        }
         let field: Point | undefined
         if (patches.length) {
           value = Infinity
@@ -674,11 +774,15 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           else if (depots.some((q) => distance(q, at) < 8 ** 2)) value += 70
           // A wide refinery at the edge of sight may overlap unseen
           // buildings or fresh ore. Keep blind sites as a fallback.
-          if (depots.length && !f.h.satellite)
+          if ((depots.length || f.contested) && !f.h.satellite)
             for (const cell of footprint(p, d)) if (!f.visible(cell)) value += 15
           value += distance(at, home) * 0.015
           if (posts.some((p) => distance(p, at) < 11 ** 2)) value -= 140
         }
+        // Capturing a forward factory extends the build radius before
+        // the first refinery is ready. Prefer a safe home mine while
+        // there is no income, even when the far patch has more ore.
+        if (campaign && proc && !depots.length && f.beyondLine(at)) value += 350
         if (campaign && d.exit && d.producers.includes('vehicle')) {
           // A clear foundation can still open onto a cliff. Keep a fallback
           // for tight maps where the factory can use a side exit.

@@ -1,11 +1,18 @@
-import { building, ring, CELL, partners } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Info, Row, Point, Lane, regions } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, ring, CELL, partners, regions } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Info, Row, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+
+// Only use this for the briefing's original neutral sites. A map can
+// give a regular faction war factory to the neutral house.
+export function claimable(d: Briefing['products'][string]) {
+  return d.capturable && (d.group === 'civilian' || d.provides.includes('factory'))
+}
+
 function elevation(b: Briefing, r: Row) {
   return parseInt((r.under ? b.underDeck?.[r.y * b.width + r.x]?.[1] : b.levels?.[r.y]?.[r.x]) ?? '0', 32)
 }
@@ -143,6 +150,29 @@ export function sightIndex(cells: readonly number[], size: number): Mask {
   }
   if (Object.isFrozen(cells)) masks.set(cells, result)
   return result
+}
+
+// Test a bounded walk with the engine's own elevation and corner rules.
+// Cells outside the crop cannot supply a long detour through another base.
+export function localReach(
+  b: Briefing,
+  from: Point,
+  movement: string,
+  radius: number,
+  blocked: (x: number, y: number) => boolean,
+) {
+  const left = Math.max(0, from.x - radius),
+    top = Math.max(0, from.y - radius)
+  const crop = (rows: readonly string[]) =>
+    rows.slice(top, from.y + radius + 1).map((row) => row.slice(left, from.x + radius + 1))
+  const tiles = crop(b.tiles)
+  const width = tiles[0]!.length
+  const obstacles = new Set<number>()
+  for (let y = 0; y < tiles.length; y++)
+    for (let x = 0; x < width; x++) if (blocked(left + x, top + y)) obstacles.add(y * width + x)
+  const local = regions(tiles, b.terrain, b.levels && crop(b.levels), movement, b.diagonal, obstacles)
+  const start = { x: from.x - left, y: from.y - top }
+  return (p: Point) => local(start, { x: p.x - left, y: p.y - top })
 }
 
 // Only immutable type data is common to different decisions and seats.
@@ -424,6 +454,30 @@ export function front(
     if (hit && !behindLines(hit)) attackers.set(source, hit)
   }
   const atRisk = (r: Row) => assets.some((a) => distance(a, r) < 9 ** 2)
+  // When two bases face each other across a short approach, both can be
+  // inside the old alert radius. Leave the far half to an organised wave.
+  // A point-blank start has no safe rear area, so fight there immediately.
+  const neighbours = starts.flatMap((at) => {
+    const d = distance(at, home)
+    if (d < 17 ** 2 || d > 42 ** 2 || !connected('foot', home, at)) return []
+    // Pull the perpendicular bisector back one cell for a staging buffer.
+    return [{ at, margin: 2 * Math.sqrt(d) }]
+  })
+  const contested = neighbours.length > 0
+  const beyondLine = (p: Point) => {
+    if (!contested) return false
+    const gap = distance(p, home)
+    return gap >= 10 ** 2 && neighbours.some(({ at, margin }) => distance(at, p) <= gap + margin)
+  }
+  const defendSite = (r: Row) =>
+    (profile[r.type]!.asset || products[r.type]!.group === 'structure') && !beyondLine(r)
+  const incursion = (r: Row) => {
+    if (!contested || units[r.type]!.movement === 'air' || !beyondLine(r)) return true
+    const hit = attackers.get(r.id)
+    // Intercept real attacks on the economy, even at a forward mine.
+    // Trading fire with a sentry at the pass must not pull in each recruit.
+    return !!(hit && defendSite(hit)) || (intruder(r) && assets.some((a) => distance(a, r) <= 6 ** 2))
+  }
   const threats = enemies
     .filter(
       (r) =>
@@ -434,6 +488,7 @@ export function front(
           !profile[r.type]!.scout &&
           !profile[r.type]!.worker),
     )
+    .filter(incursion)
     .sort(
       (x, y) =>
         Number(attackers.has(y.id)) - Number(attackers.has(x.id)) ||
@@ -512,15 +567,30 @@ export function front(
       const at = d.producers.includes('vehicle') && outlet(u, d)
       return at && distance(r, at) < 3 ** 2
     })
-    if (gate) regroup(r)
+    if (gate) regroup(r, true)
   }
-  const regroup = (r: Row) => {
+  const shortRoute = (r: Row, radius = 10) => {
+    const fixed = foundations()
+    return localReach(
+      b,
+      r,
+      units[r.type]!.movement,
+      radius,
+      (x, y) =>
+        (x !== r.x || y !== r.y) && (fixed.has(y * b.width + x) || (contested && beyondLine({ x, y }))),
+    )
+  }
+  const regroup = (r: Row, leavingFactory = false) => {
+    // Raiding parties returning from across the map may need a long walk.
+    // A new recruit clearing a factory door must stay on the near side.
+    const local = leavingFactory && contested ? shortRoute(r) : undefined
     const dest = [...ring(home, 1, 1, 7)]
       .filter(
         (p) =>
           distance(p, r) > 4 ** 2 &&
           !blocked().has(p.y * b.width + p.x) &&
-          connected(units[r.type]!.movement, r, p),
+          connected(units[r.type]!.movement, r, p) &&
+          (!local || local(p)),
       )
       .sort((a, b) => distance(a, r) - distance(b, r))[0]
     if (dest) {
@@ -542,6 +612,7 @@ export function front(
     truckDepot,
     stage,
     regroup,
+    shortRoute,
     blocked,
     layout,
     reserve,
@@ -583,6 +654,9 @@ export function front(
     approach,
     near,
     intruder,
+    contested,
+    beyondLine,
+    defendSite,
     armed,
     armedEnemies,
     threats,

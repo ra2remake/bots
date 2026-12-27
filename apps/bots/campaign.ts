@@ -10,6 +10,7 @@ import {
   canFire,
   protectRefinery,
   holdLine,
+  staffBunker,
   garrison,
   intercept,
   respond,
@@ -37,7 +38,7 @@ import { abilities } from './abilities.js'
 import { StrikeGroup } from './strike-group.js'
 import { Robots } from './robots.js'
 import { Recon } from './recon.js'
-import { diversify } from './technology.js'
+import { diversify, homeFactory } from './technology.js'
 import { industry, openingRhinos, produce, research } from './production.js'
 import { securePosts, site } from './construction.js'
 import { aidAllies, service } from './service.js'
@@ -232,6 +233,7 @@ export class Campaign {
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
     const ferry = !rescue && expedition(f, this.raid.carrier)
     const request = this.raid.step(f, holdVehicles, rescue)
+    if (!rescue) homeFactory(f)
     const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
     if (!rescue) recallTransports(f)
     if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
@@ -275,7 +277,7 @@ export class Campaign {
     if (tick >= 1800 || f.count('yard') || f.count('mcv') > 1) this.expansion.recover(f)
     if (!oil && !rescue && f.count('yard')) this.expansion.step(f)
     const tryEntry = this.entryLimiter(f)
-    if (!rescue) reactors(f, tryEntry)
+    if (!rescue && !staffBunker(f)) reactors(f, tryEntry)
     this.recon.step(f, oil, repair, rescue, tryEntry)
     this.strike.step(f, this.wave, rescue)
     if (!rescue) {
@@ -313,7 +315,7 @@ export class Campaign {
     }
     rallyInfantry(f, targets)
     crush(f)
-    heroes(f, targets)
+    heroes(f, targets, this.wave)
     intercept(f)
     loadCrews(f, tryEntry)
     const fallout = radiation(f)
@@ -405,11 +407,20 @@ export class Campaign {
         (!land ? units[r.type]!.movement === 'air' || products[r.type]!.group === 'naval' : true),
     )
     const desired = columnSize(f)
-    // A productive factory can keep building the next wave even after
-    // a raid takes the yard. Do not turn every third tank into a last stand.
-    const canReplace = f.factories > 0 && (f.mines.length > 0 || h.fundsPerPeriod > 0)
+    // Keep a reserve during initial deployment or when production
+    // can replace losses after the construction yard is destroyed.
+    const barracksOnly =
+      f.contested &&
+      !f.count('yard') &&
+      !f.factories &&
+      f.has('barracks') &&
+      (h.fundsPerPeriod > 0 || h.credits >= 300 || h.queues.infantry.length > 0)
+    const canReplace =
+      barracksOnly ||
+      (f.factories > 0 && (f.mines.length > 0 || h.fundsPerPeriod > 0)) ||
+      (f.contested && tick < 1800 && f.mcvs.length > 0)
     const muster =
-      (allies || (this.yr && soviet) || (desired > 0 && f.armor.length >= 3)) &&
+      (f.contested || allies || (this.yr && soviet) || (desired > 0 && f.armor.length >= 3)) &&
       land &&
       (!!f.count('yard') || canReplace)
     // Count a fresh, local fighting group. A scout car, an empty Fortress, and
@@ -527,8 +538,16 @@ export class Campaign {
           f.ready(r) &&
           (r.own?.status?.charge ?? 0) >= products[r.type]!.charge - 450,
       )
+    // Keep the original infantry rush and let surviving barracks
+    // send a small squad even when no more armour can be built.
+    const footPush =
+      f.contested &&
+      (barracksOnly || (rush && strength > defense * ratio)) &&
+      reserve.filter((r) => products[r.type]!.group === 'infantry' && units[r.type]!.movement !== 'air')
+        .length >= (barracksOnly ? 5 : 9)
     const attack = muster
-      ? (!waitForTech &&
+      ? footPush ||
+        (!waitForTech &&
           ready &&
           (firstStrike ||
             (join && strength * 1.5 > defense) ||
@@ -591,7 +610,7 @@ export class Campaign {
             !assigned.has(r.id) &&
             !r.combat?.deployed &&
             r.own!.order.kind !== 'attack' &&
-            distance(r, objective) > 14 ** 2,
+            distance(r, objective) > (f.contested ? 9 : 14) ** 2,
         )
         .sort((a, b) => distance(a, objective) - distance(b, objective))
       regroupAtTurn(f, column, this.lastLane, this.waited)
@@ -599,13 +618,21 @@ export class Campaign {
       if (column.length >= 4) {
         const middle = column[Math.floor(column.length / 2)]!
         for (const r of column) {
+          // A fast lead vehicle can reach the other base before the
+          // normal 28-cell regroup check. Wait once on our own side,
+          // only while the rest of this column can still catch up.
+          const local =
+            f.contested &&
+            distance(r, home) <= 28 ** 2 &&
+            !f.beyondLine(r) &&
+            distance(r, middle) <= 22 ** 2
           if (
             assigned.has(r.id) ||
-            distance(r, home) <= 28 ** 2 ||
-            distance(r, middle) < 14 ** 2 ||
+            distance(r, home) <= (local ? 7 : 28) ** 2 ||
+            distance(r, middle) < (local ? 9 : 14) ** 2 ||
             distance(r, objective) >= distance(middle, objective) ||
             column.some((u) => u !== r && distance(u, r) <= 8 ** 2) ||
-            enemies.some((e) => f.armed(e) && distance(e, r) < 14 ** 2)
+            enemies.some((e) => f.armed(e) && distance(e, r) < (local ? 10 : 14) ** 2)
           )
             continue
           const waited = this.waited.get(r.id)
@@ -620,10 +647,10 @@ export class Campaign {
     for (const r of force) {
       if (assigned.has(r.id) || r.combat?.deployed) continue
       if (
-        muster &&
         !this.wave.has(r.id) &&
         units[r.type]!.movement !== 'air' &&
-        (allies || (tag(r.type, 'tank') && !threats.length))
+        muster &&
+        (f.contested || allies || (tag(r.type, 'tank') && !threats.length))
       ) {
         holdLine(f, r)
         continue

@@ -1,7 +1,7 @@
 import { footprint, neighbors, partners, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { distance, type Front, type TryEntry } from './front.js'
+import { claimable, distance, validMatchup, type Front, type TryEntry } from './front.js'
 import { passage } from './routes.js'
 import { coverage, type Cover } from './column.js'
 
@@ -71,7 +71,7 @@ function survey(f: Front) {
   const sites: Site[] = []
   for (const p of b.sites) {
     const d = products[p.type]!
-    if (!d.capturable || d.group !== 'civilian') continue
+    if (!claimable(d)) continue
     // Aim at a reachable edge, even for a foundation on impassable terrain.
     const edge = [...ring(p, d.width, d.height)].filter((q) => connected('foot', home, q))
     const approach = edge.sort((a, c) => distance(a, home) - distance(c, home))[0]
@@ -81,17 +81,18 @@ function survey(f: Front) {
     for (const start of starts)
       if (connected('foot', start, approach))
         theirs = Math.min(theirs, Math.sqrt(distance(start, approach)))
-    const value = d.income
-      ? 32
-      : d.special === 'airdrop'
-        ? 25
-        : d.power > 0
-          ? 20
-          : d.provides.includes('workshop') || tag(p.type, 'depot')
-            ? 18
-            : tag(p.type, 'tech-site')
-              ? 14
-              : 0
+    const value =
+      d.income || f.profile[p.type]!.factory
+        ? 32
+        : d.special === 'airdrop'
+          ? 25
+          : d.power > 0
+            ? 20
+            : d.provides.includes('workshop') || tag(p.type, 'depot')
+              ? 18
+              : tag(p.type, 'tech-site')
+                ? 14
+                : 0
     const risk = Math.max(0, ours - theirs) * 1.6 + (theirs < 16 ? 25 : 0)
     sites.push({ ...p, key: p.y * b.width + p.x, score: ours + risk - value, approach })
   }
@@ -317,7 +318,6 @@ export class Recon {
       ready,
     } = f
     const origin = JSON.stringify([home, ...starts])
-    if (!reserve && !oil && !repair) this.rush(f)
     // A lost scout's last sighting can still inform a flank. Clear any
     // contact contradicted by fresh vision. Never issue orders by memory.
     for (const [id, d] of this.cover) if (tick >= d.until || visible(d.at)) this.cover.delete(id)
@@ -337,6 +337,7 @@ export class Recon {
     const contacts = new Map(rows.filter((r) => products[r.type]!.capturable).map((r) => [key(r), r]))
     const available: Site[] = []
     const used = new Set<number>()
+    const strategic = (s: Site) => tag(s.type, 'tech-site') || f.profile[s.type]!.factory
     for (const site of sites) {
       const target = contacts.get(site.key)
       if (
@@ -349,7 +350,7 @@ export class Recon {
       if (target) this.surveyed.delete(site.key)
       // Do not spend an endless stream of engineers trading the same derrick.
       if (target?.owner && oil && h.fundsPerPeriod && (h.credits < 1600 || f.force.length < 3)) continue
-      const reclaim = !!target?.owner && tag(site.type, 'tech-site')
+      const reclaim = !!target?.owner && strategic(site)
       if (
         target?.owner &&
         !oil &&
@@ -361,7 +362,17 @@ export class Recon {
       if (this.surveyed.has(site.key) || (this.avoid.get(site.key) ?? 0) > tick) continue
       if (oil && !products[site.type]!.income && h.fundsPerPeriod === 0) continue
       if (site.score > (oil ? 85 : reclaim ? 65 : tick < 9000 ? 25 : 55)) continue
-      const danger = enemies.some((r) => f.armed(r) && distance(site, r) < 11 ** 2 && r !== target)
+      // A wide factory can open behind our lines even if its far corner
+      // is close to a scout on the other side of the pass. Check the
+      // entry side. The route check below still tests actual weapon ranges.
+      const factory = f.profile[site.type]!.factory
+      const entry = factory ? site.approach : site
+      const danger = enemies.some(
+        (r) =>
+          f.armed(r) &&
+          distance(entry, r) < (factory && tag(r.type, 'scout') ? 6 : 11) ** 2 &&
+          r !== target,
+      )
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
       if (!route(home, site.approach)) continue
       if (target && !target.owner && breach(f, site, reserve)) {
@@ -380,9 +391,11 @@ export class Recon {
       }
       available.push(site)
     }
-    const priorityOf = (s: Site) =>
-      s.score - (contacts.get(s.key)?.owner && tag(s.type, 'tech-site') ? 18 : 0)
+    const priorityOf = (s: Site) => s.score - (contacts.get(s.key)?.owner && strategic(s) ? 18 : 0)
     available.sort((a, b) => priorityOf(a) - priorityOf(b))
+    const nearbyFactory = (s: Site) =>
+      f.profile[s.type]!.factory && !contacts.get(s.key)?.owner && distance(home, s.approach) <= 25 ** 2
+    if (!reserve && !oil && !repair && !available.some(nearbyFactory)) this.rush(f)
     const engineers = my.filter((r) => tag(r.type, 'engineer'))
     // Reserve one nearby site per allied engineer on approach. Allied
     // orders are private, so use only visible positions and motion.
@@ -471,8 +484,8 @@ export class Recon {
       else move(r, site.approach)
     }
     const want = available.find((s) => !used.has(s.key))
-    const recapture =
-      want && contacts.get(want.key)?.owner && tag(want.type, 'tech-site') && !f.threats.length
+    const recapture = want && contacts.get(want.key)?.owner && strategic(want) && !f.threats.length
+    const factory = want && nearbyFactory(want)
     const localOil =
       want && products[want.type]!.income && distance(want, home) < 33 ** 2 && h.credits > 3200
     // A stranded landing party cannot claim a mainland site. Only count
@@ -485,6 +498,7 @@ export class Recon {
       !!want &&
       !reserveForMiner &&
       (oil ||
+        factory ||
         recapture ||
         localOil ||
         tick > 7500 ||
@@ -492,7 +506,8 @@ export class Recon {
         f.force.length >= screen) &&
       localCrew < (oil ? 3 : tick < 7800 && !localOil ? 1 : 2) &&
       (oil ||
-        (h.credits > (recapture ? 1100 : 1700) && (!f.threats.length || !!products[want.type]!.income)))
+        (h.credits > (recapture ? 1100 : 1700) &&
+          (!f.threats.length || factory || !!products[want.type]!.income)))
     const scout = find('infantry', 'scout')
     const dogs = my.filter((r) => tag(r.type, 'scout'))
     if (tick % 90 === 0 && !h.satellite) {
@@ -520,7 +535,11 @@ export class Recon {
       if (this.recent.length > 6) this.recent.shift()
       move(r, at)
     }
-    const danger = enemies.find((r) => near(r) && (tag(r.type, 'engineer') || tag(r.type, 'spy')))
+    // Keep the first visible infiltrator as the dogs' shared target.
+    // The perimeter test only rules out bait across a nearby pass.
+    const danger = enemies.find(
+      (r) => near(r) && (tag(r.type, 'engineer') || tag(r.type, 'spy')) && f.threats.includes(r),
+    )
     const unknown = starts.filter((p) => !visible(p) && f.connected('foot', home, p))
     const priority =
       unknown[0] ??
@@ -528,7 +547,10 @@ export class Recon {
         ? available.find((p) => !visible(p))?.approach
         : undefined)
     if (!reserve) {
-      if (repair || (needCrew && (oil || (this.nextScout === 0 && products[want!.type]!.income))))
+      if (
+        repair ||
+        (needCrew && (oil || factory || (this.nextScout === 0 && products[want!.type]!.income)))
+      )
         plan(find('infantry', 'engineer'))
       if (
         priority &&
@@ -616,7 +638,7 @@ export class Recon {
     for (const [i, dog] of dogs.entries()) {
       if (!ready(dog) || f.assigned.has(dog.id)) continue
       f.assigned.add(dog.id)
-      if (danger && near(dog)) {
+      if (danger && near(dog) && validMatchup(b, dog, danger, h.bridgeDamage)) {
         const order = dog.own!.order
         if (order.kind !== 'attack' || order.target !== danger.id)
           issue(dog, 'order:attack', { target: danger.id })

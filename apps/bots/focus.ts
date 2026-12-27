@@ -57,6 +57,9 @@ function interceptors(f: Front, prisms: Row[]) {
         (r) => !pursuit.has(r.id) && canFire(f, r, e) && f.connected(f.units[r.type]!.movement, r, e),
       )
       .sort((a, b) => distance(a, e) - distance(b, e))
+    // A passive Prism Tank across the pass is not a reason for the
+    // first recruit to leave cover. Keep the full response to a siege.
+    if (!active && f.beyondLine(e) && responders.length < 2) continue
     if (!active && responders.length < 3 && towers.some((t) => distance(t, e) < 9 ** 2)) continue
     for (const r of responders.slice(0, 4)) {
       if (!active && distance(r, e) > 11 ** 2 && responders.length < 2 && r.type !== 'dron') continue

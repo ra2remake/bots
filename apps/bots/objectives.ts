@@ -228,9 +228,11 @@ export function protectMines(f: Front, wave: ReadonlySet<number>) {
   const protectedFields: Point[] = []
   let guards = 0
   for (const mine of mines) {
-    if (distance(mine, home) < 12 ** 2) continue
+    // A miner crossing a short front shouldn't pull each fresh tank
+    // or Initiate through the opposing line after it.
+    if (distance(mine, home) < 12 ** 2 || f.beyondLine(mine)) continue
     const slave = f.profile[mine.type]!.slaveMine
-    const attackers = armedEnemies.filter((e) => distance(mine, e) < 12 ** 2)
+    const attackers = armedEnemies.filter((e) => distance(mine, e) < 12 ** 2 && !f.beyondLine(e))
     if (!slave) {
       if (
         guards >= 2 ||
@@ -300,7 +302,11 @@ export function protectMines(f: Front, wave: ReadonlySet<number>) {
       .sort((a, b) => distance(a, mine) - distance(b, mine))
     for (const r of escort.slice(0, attackers.length ? 2 : 1)) {
       // An isolated defensive escort must not chase a miner into a turret.
-      const victim = attackers.find((e) => canFire(f, r, e))
+      const local = f.contested && attackers.length ? f.shortRoute(r, 16) : undefined
+      const victim = attackers.find(
+        (e) =>
+          canFire(f, r, e) && (!local || distance(r, e) <= f.profile[r.type]!.range ** 2 || local(e)),
+      )
       const order = r.own!.order
       if (victim) {
         assigned.add(r.id)

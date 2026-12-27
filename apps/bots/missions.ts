@@ -123,7 +123,7 @@ export function reactors(f: Front, tryEntry: TryEntry) {
   }
 }
 
-export function heroes(f: Front, targets: Row[]) {
+export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
   for (const r of f.force) {
     if (!['tany', 'boris', 'yuripr'].includes(r.type) || f.assigned.has(r.id)) continue
     const psy = r.type === 'yuripr'
@@ -150,6 +150,20 @@ export function heroes(f: Front, targets: Row[]) {
         )[0] ||
       nearby
     if (!target) continue
+    // A short walk to a valuable building can still cross a defended
+    // pass. Join the next wave there, without delaying a local shot,
+    // a naval target or a commando already dropped behind the lines.
+    if (
+      f.contested &&
+      f.land &&
+      !ship &&
+      !wave.has(r.id) &&
+      !f.beyondLine(r) &&
+      f.beyondLine(target) &&
+      distance(r, nearest(r, target, f.products[target.type]!)) > f.profile[r.type]!.range ** 2 &&
+      f.armedEnemies.some((p) => distance(p, target) <= 14 ** 2)
+    )
+      continue
     // Use an unguarded approach through water when the defended land route
     // is exposed. Within striking distance let the unit pick its proper weapon.
     if (

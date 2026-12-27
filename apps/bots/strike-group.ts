@@ -88,10 +88,16 @@ function assembleAt(f: Front, rows: Row[], range: number, existing?: Muster) {
     f.h.rubble,
   )
   const move = f.units[lead.type]!.movement
+  const local = f.contested ? f.shortRoute(lead, 18) : undefined
   const free = (at: Point) => {
     for (let y = at.y - range; y <= at.y + range; y++)
       for (let x = at.x - range; x <= at.x + range; x++)
-        if (!f.connected(move, lead, { x, y }) || blocked.has(y * f.b.width + x)) return false
+        if (
+          (local && !local({ x, y })) ||
+          !f.connected(move, lead, { x, y }) ||
+          blocked.has(y * f.b.width + x)
+        )
+          return false
     return true
   }
   if (existing && free(existing)) {
@@ -380,6 +386,7 @@ export class StrikeGroup {
       if (f.assigned.has(r.id)) continue
       const i = places.findIndex((p) => f.connected(f.units[r.type]!.movement, r, p))
       if (i < 0) continue
+      if (f.contested && !f.shortRoute(r, 18)(at)) continue
       const p = places.splice(i, 1)[0]!
       f.issue(r, 'order:move', { x: p.x, y: p.y })
     }

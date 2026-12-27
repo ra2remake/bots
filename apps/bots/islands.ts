@@ -1,5 +1,5 @@
 import { partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front } from './front.js'
+import { claimable, distance, type Front } from './front.js'
 import { passage } from './routes.js'
 
 type Landing = { site: Point; shore: Point; target: Row | undefined }
@@ -47,8 +47,7 @@ function alliedLandings(f: Front, boat: Row) {
       const d = f.products[p.type]!
       const dist = distance(p, ally)
       if (
-        d.group !== 'civilian' ||
-        !d.capturable ||
+        !claimable(d) ||
         claimed.has(p) ||
         dist >= gap ||
         (ally.combat.moving && distance(p, ally.combat.moving) > dist)
@@ -77,8 +76,7 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
     cost = Infinity
   for (const site of b.sites) {
     const d = products[site.type]!
-    if (!d.capturable || d.group !== 'civilian' || claimed?.has(site) || connected('foot', home, site))
-      continue
+    if (!claimable(d) || claimed?.has(site) || connected('foot', home, site)) continue
     // A busy landing cell or a newly revealed oil well must not send a
     // loaded carrier back and forth between two islands.
     const continuing =
@@ -94,12 +92,14 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
       ? distance(crew, site) - 300
       : continuing
         ? -1
-        : (distance(from, site) + own * 0.25) / (d.income ? 3 : d.special ? 2 : 1)
+        : (distance(from, site) + own * 0.25) /
+          (d.income ? 3 : d.special || f.profile[site.type]!.factory ? 2 : 1)
     if (score >= cost) continue
     const target = f.rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
     if (
       (target?.owner &&
-        (!f.tag(target.type, 'tech-site') || partners(b.teams, f.info.player, target.owner))) ||
+        ((!f.tag(target.type, 'tech-site') && !f.profile[target.type]!.factory) ||
+          partners(b.teams, f.info.player, target.owner))) ||
       (!target && f.visible(site)) ||
       f.enemies.some((e) => f.armed(e) && distance(site, e) < 10 ** 2) ||
       f.teammates.some((r) => f.tag(r.type, 'engineer') && distance(r, site) < 6 ** 2)

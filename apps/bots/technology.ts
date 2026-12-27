@@ -1,4 +1,48 @@
-import type { Front } from './front.js'
+import { driveable, type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { outlet, type Front } from './front.js'
+
+// A preplaced factory may face a cliff. Check the exterior cell and the
+// two side lanes of its ramp, ignoring short-lived traffic at the gate.
+function openGate(f: Front, r: Row) {
+  const d = f.products[r.type]!
+  const gate = outlet(r, d)
+  if (!gate || !d.exit) return true
+  const { dx, dy } = d.exit
+  const level = (x: number, y: number) => parseInt(f.b.levels?.[y]?.[x] ?? '0', 32)
+  for (const side of [0, -1, 1]) {
+    const x = gate.x + side * dy,
+      y = gate.y + side * dx
+    if (side && !driveable(r, d, { x: x - dx, y: y - dy })) continue
+    if (Math.abs(level(x, y) - level(r.x, r.y)) <= 1 && f.connected('track', f.home, { x, y }))
+      return true
+  }
+  return false
+}
+
+// A captured plant contributes production speed even with a sealed exit.
+// Retain it, but secure a working door and the laboratory's own prerequisite.
+export function homeFactory(f: Front) {
+  if (!f.factories || !f.has('proc') || !f.count('yard') || f.h.low || f.h.queues.structure.length) return
+  const factories = f.my.filter((r) => f.profile[r.type]!.factory)
+  const native = (id: string) => f.products[id]!.faction === f.h.faction
+  const missing = !f.has('tech') && !factories.some((r) => native(r.type))
+  if (!missing && factories.some((r) => openGate(f, r))) return
+  // At most one home replacement for blocked map sites. A cramped
+  // island with no usable exit cannot be fixed by filling it with plants.
+  if (
+    !missing &&
+    factories.length >= 2 &&
+    factories.some((r) => !f.b.sites.some((p) => p.x === r.x && p.y === r.y && p.type === r.type))
+  )
+    return
+  const plant =
+    f.choices.find(
+      (id) => f.products[id]!.group === 'structure' && f.profile[id]!.factory && native(id),
+    ) ??
+    (!missing && f.find('structure', 'factory'))
+  if (!plant) return
+  f.plan(f.h.supply - f.h.demand + f.products[plant]!.power < 0 ? f.power : plant)
+}
 
 // A factory requires its own barracks even when another side has already
 // provided the shared "barracks" prerequisite. Only request unlocked items.

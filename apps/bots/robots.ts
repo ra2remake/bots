@@ -248,8 +248,16 @@ export class Robots {
     // A passing scout must not flip the staging point from one edge
     // of the base to the other.
     const front = coast ?? f.starts[0] ?? f.objective
-    const rally = [...ring(home, 1, 1, 11)]
-      .filter((p) => f.connected(move, home, p) && !f.foundations().has(p.y * f.b.width + p.x))
+    // On a short front the usual edge can already be inside the
+    // opposing base. Keep the waiting vehicles behind the picket.
+    const local = f.contested ? f.shortRoute(fresh[0]!, 16) : undefined
+    const rally = [...ring(home, 1, 1, f.contested ? 7 : 11)]
+      .filter(
+        (p) =>
+          (!local || local(p)) &&
+          f.connected(move, home, p) &&
+          !f.foundations().has(p.y * f.b.width + p.x),
+      )
       .sort((a, b) => distance(a, front) - distance(b, front))[0]
     const ready = rally ? fresh.filter((r) => distance(r, rally) < 8 ** 2) : fresh
     if (
@@ -259,7 +267,7 @@ export class Robots {
       if (tick - this.waiting > 5400 && (!robot || !f.has('factory'))) return
       for (const r of fresh) {
         f.assigned.add(r.id)
-        if (rally && distance(r, rally) > 5 ** 2) f.move(r, rally)
+        if (rally && distance(r, rally) > 5 ** 2 && (!local || local(r))) f.move(r, rally)
         else if (f.idle(r)) f.stage(r)
       }
       return
