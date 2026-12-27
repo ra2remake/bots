@@ -1,4 +1,11 @@
-import { building, ring, CELL, partners, regions } from '@ra2remake/engine/modules/tactics/api.js'
+import {
+  building,
+  ring,
+  CELL,
+  partners,
+  regions,
+  rampTurns,
+} from '@ra2remake/engine/modules/tactics/api.js'
 import type { Info, Row, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
@@ -125,6 +132,26 @@ export function outlet(p: Point, d: Briefing['products'][string]) {
     y += door.dy
   }
   return { x: p.x + x, y: p.y + y }
+}
+
+// Keep a real exit available on preplaced factories facing a cliff.
+// Parked units can move. Another foundation permanently seals the lane.
+export function vehicleOutlet(f: Front, r: Row, movement = 'track', home?: Point) {
+  const d = f.products[r.type]!,
+    gate = outlet(r, d)
+  if (!gate) return
+  const { tiles, terrain, levels, width } = f.b
+  const level = (p: Point) => parseInt(levels?.[p.y]?.[p.x] ?? '0', 32)
+  const ground = (p: Point) => {
+    const tile = tiles[p.y]?.[p.x]
+    return !!tile && !!terrain[tile]?.[movement] && Math.abs(level(p) - level(r)) <= 1
+  }
+  const open = (p: Point) =>
+    ground(p) && !f.foundations().has(p.y * width + p.x) && (!home || f.connected(movement, home, p))
+  if (open(gate)) return gate
+  return rampTurns(r, d, gate).find(
+    ({ target, corners }) => open(target) && (!corners || corners.every(ground)),
+  )?.target
 }
 export type Route = (movement: string, from: Point, to: Point) => boolean
 export type Send = (type: string, data: PlayerIntent['payload']) => void

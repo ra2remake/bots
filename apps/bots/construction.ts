@@ -11,7 +11,7 @@ import {
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, localReach, outlet, type Front } from './front.js'
+import { distance, localReach, outlet, vehicleOutlet, type Front } from './front.js'
 import { alliedFront, deposits, groundFire, miningPosts } from './geography.js'
 
 // Measure the road across the direction of travel, including height
@@ -250,12 +250,13 @@ export function seaway(f: Front, allowTransport = false) {
 function factoryAccess(f: Front, type: string) {
   const { b, products } = f
   const d = products[type]!
+  const movement = b.units[f.find('vehicle', 'tank') ?? '']?.movement ?? 'track'
   const gates: Point[] = []
   for (const r of f.my) {
     const box = products[r.type]!
-    const at =
-      (box.producers.includes('vehicle') || (d.wallRange && box.producers.includes('infantry'))) &&
-      outlet(r, box)
+    const at = box.producers.includes('vehicle')
+      ? vehicleOutlet(f, r, movement)
+      : d.wallRange && box.producers.includes('infantry') && outlet(r, box)
     if (at) gates.push(at)
     if (d.wallRange && box.unload) gates.push({ x: r.x + box.unload.x + 1, y: r.y + box.unload.y })
   }
@@ -263,7 +264,6 @@ function factoryAccess(f: Front, type: string) {
   if (!factory && !d.unload && !gates.length) return
   const fixed = f.foundations()
   const radius = 14
-  const movement = b.units[f.find('vehicle', 'tank') ?? '']?.movement ?? 'track'
   function open(gate: Point, site?: Point, spans?: ReadonlySet<number>, field?: Point) {
     if (gate.x < 0 || gate.y < 0 || gate.x >= b.width || gate.y >= b.tiles.length) return false
     const reachable = localReach(
@@ -318,6 +318,10 @@ function reserveExits(f: Front) {
     const door = box.exit
     const at = outlet(r, box)
     if (!door || !at) continue
+    if (box.producers.includes('vehicle')) {
+      const lane = vehicleOutlet(f, r)
+      if (lane && distance(at, lane)) busy.add(lane.y * b.width + lane.x)
+    }
     for (let i = 0; i < (box.producers.includes('vehicle') ? 2 : 3); i++) {
       const x = at.x + i * door.dx,
         y = at.y + i * door.dy
