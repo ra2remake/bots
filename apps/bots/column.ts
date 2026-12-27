@@ -1,7 +1,61 @@
-import { partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front } from './front.js'
+import { nearest, partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { distance, groundReach, type Front } from './front.js'
 
 export type Cover = { at: Point; range: number; weight: number }
+
+// The advance order and the guards clearing its road must choose the
+// same front when a bridge, cliff or foundation cuts the preferred route.
+export function columnGoal(f: Front, r: Row, goal: Point, sites: Row[]) {
+  const range = Math.max(1, groundReach(f, r))
+  const direct = f.roads.approach(r, goal, range)
+  if (direct) return direct
+  for (const site of sites) {
+    const at = f.roads.approach(r, nearest(r, site, f.products[site.type]!), range)
+    if (at) return at
+  }
+  for (const p of f.starts) {
+    if (f.visible(p)) continue
+    const at = f.roads.approach(r, p, 3)
+    if (at) return at
+  }
+  return undefined
+}
+
+// Do not replace a failed march with a point six cells closer in a
+// straight line. The first leg out of a cul-de-sac can face away from
+// the enemy. Use a real route, and try the next front if there is none.
+export function columnAdvance(f: Front, r: Row, goal: Point, sites: Row[]) {
+  const movement = f.units[r.type]!.movement
+  if (
+    f.products[r.type]!.group !== 'vehicle' ||
+    movement === 'air' ||
+    f.roads.vehicleObstacles().has(r.y * f.b.width + r.x)
+  )
+    return f.approach(r, goal, 6)
+  const stuck = r.own!.status?.pathBlocked
+  const at = columnGoal(f, r, goal, sites)
+  // A building's centre identifies a shared attack order for the rest
+  // of the column. Keep it only if the column can reach its perimeter.
+  if (at && at !== goal && !stuck && f.connected(movement, r, goal)) {
+    for (const site of sites) {
+      const box = f.products[site.type]!
+      if (!distance(goal, nearest(goal, site, box)) && distance(at, nearest(at, site, box)) <= 2)
+        return goal
+    }
+  }
+  if (!at || !stuck || distance(r, at) <= 8 ** 2) return at
+  const path = f.roads.path(r, at)
+  if (!path) return
+  const busy = f.blocked()
+  for (let i = Math.min(6, path.length) - 1; i >= 1; i--) {
+    const step = path[i]!
+    const k = step.y * f.b.width + step.x
+    if (busy.has(k) || step.under) continue
+    busy.add(k)
+    return step
+  }
+  return at
+}
 
 // A partner in a four-pair melee can help the attack, but a third
 // party can still enter our base. Release the picket in the final duel.

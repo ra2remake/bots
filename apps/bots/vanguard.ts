@@ -344,6 +344,7 @@ export class Vanguard {
         if (gi && air && distance > range && !weapons[u.weapons[0]!]?.air) continue
         const hit = (gun.damage * (gun.verses[v.armor] ?? 0) * meta.burst) / 100
         if (!hit || distance * CELL < meta.minimum || distance > Math.max(12, range)) continue
+        if (!air && this.support.campaign && !this.support.roads.pursue(r, target, id)) continue
         const priority =
           v.tags.includes('engineer') || v.tags.includes('spy')
             ? 190

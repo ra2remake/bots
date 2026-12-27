@@ -384,7 +384,8 @@ export class StrikeGroup {
     for (const r of incoming) {
       if (!places.length) break
       if (f.assigned.has(r.id)) continue
-      const i = places.findIndex((p) => f.connected(f.units[r.type]!.movement, r, p))
+      const road = f.roads.zones(f.units[r.type]!.movement)
+      const i = places.findIndex((p) => road(r, p))
       if (i < 0) continue
       if (f.contested && !f.shortRoute(r, 18)(at)) continue
       const p = places.splice(i, 1)[0]!

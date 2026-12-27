@@ -1,4 +1,4 @@
-import { ring, partners } from '@ra2remake/engine/modules/tactics/api.js'
+import { driveable, footprint, partners, repairBay, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { groundFire } from './geography.js'
@@ -50,6 +50,17 @@ export function aidAllies(f: Front) {
     if (m?.kind !== 'gather' || !m.returning || m.depot !== dock.id)
       f.issue(r, 'order:enter', { target: dock.id })
   }
+}
+
+// The private driveway opens only for a vehicle seeking service at this
+// particular bay. A sealed depot must not keep pulling it out of a column.
+function reachesBay(f: Front, r: Row, dock: Row) {
+  const d = f.products[dock.type]!
+  const bay = repairBay(dock, d)
+  const blocked = f.roads.vehicleObstacles().copy()
+  for (const p of footprint(dock, d)) if (driveable(dock, d, p)) blocked.delete(p.y * f.b.width + p.x)
+  blocked.delete(bay.y * f.b.width + bay.x)
+  return !!f.roads.path(r, bay, 0, blocked)
 }
 
 // A repair IFV is both a transport and a weapons platform to the rest of
@@ -143,7 +154,7 @@ export function service(f: Front, rescue: boolean) {
         }
         if (r.hp * 10 > r.maxHp * (f.threats.length ? 6 : 9)) return false
         if (distance(dock, r) > (r.hp * 2 <= r.maxHp ? 40 : 24) ** 2) return false
-        return connected(units[r.type]!.movement, r, f.center(dock))
+        return reachesBay(f, r, dock)
       })
       if (patient) issue(patient, 'order:enter', { target: dock.id })
     }

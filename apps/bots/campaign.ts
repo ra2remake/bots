@@ -1,5 +1,5 @@
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { building, ring } from '@ra2remake/engine/modules/tactics/api.js'
+import { building } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Briefing } from '../bot.js'
 import { distance, type Front, type TryEntry } from './front.js'
@@ -21,7 +21,8 @@ import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
 import { focusFire } from './focus.js'
 import { airPressure, radiation } from './siege.js'
-import { approachLane, columnSize, multipleRivals, regroupAtTurn } from './column.js'
+import { approachLane, columnAdvance, columnSize, multipleRivals, regroupAtTurn } from './column.js'
+import { clearLane, reopenRoad } from './traffic.js'
 import {
   columnTarget,
   objectives,
@@ -227,6 +228,8 @@ export class Campaign {
       this.airUntil = strength ? tick + 1800 : 0
     }
     const targets = objectives(f)
+    if (!rescue) reopenRoad(f, this.wave, targets)
+    clearLane(f, this.wave, targets)
     const holdVehicles =
       this.yr &&
       ((h.faction === 'allies' && tick < 12000 && f.count('tank') < 4) ||
@@ -594,7 +597,7 @@ export class Campaign {
         }
         this.wave.add(r.id)
         if (muster && line.includes(r)) {
-          const at = f.approach(r, lane, 6)
+          const at = columnAdvance(f, r, lane, targets)
           if (at) f.move(r, at, true)
         }
       }
@@ -664,7 +667,7 @@ export class Campaign {
         continue
       }
       if (r.own!.order.kind === 'attack' || (!defend && !f.idle(r))) continue
-      const target = defend ?? targets.find((p) => distance(p, r) <= 14 ** 2)
+      const target = defend ?? targets.find((p) => distance(p, r) <= 14 ** 2 && canFire(f, r, p))
       if (target && distance(r, target) <= 14 ** 2 && canFire(f, r, target)) {
         f.issue(r, 'order:attack', { target: target.id })
         continue
@@ -675,29 +678,7 @@ export class Campaign {
         !urgent && !target && !scout && this.lastLane
           ? columnTarget(f, r, targets, this.lastLane, this.wave)
           : undefined
-      let at = (shared && f.approach(r, shared, 6)) ?? f.approach(r, target ?? scout ?? objective, 6)
-      // A crowded exit or a sealed objective can exhaust all route retries.
-      // Move to open ground on the way instead of repeating the same long order.
-      if (
-        at &&
-        r.own?.status?.pathBlocked &&
-        products[r.type]!.group === 'vehicle' &&
-        distance(r, at) > 8 ** 2
-      ) {
-        const goal = at
-        const flank = [...ring(r, 1, 1, 6)]
-          .filter(
-            (p) =>
-              distance(p, goal) < distance(r, goal) &&
-              !f.blocked().has(p.y * f.b.width + p.x) &&
-              f.connected(units[r.type]!.movement, r, p),
-          )
-          .sort((a, b) => distance(a, goal) - distance(b, goal))[0]
-        if (flank) {
-          f.blocked().add(flank.y * f.b.width + flank.x)
-          at = flank
-        }
-      }
+      const at = columnAdvance(f, r, shared ?? target ?? scout ?? objective, targets)
       if (at && distance(r, at) > 1) {
         const mission = r.own!.status?.mission
         if (mission?.kind === 'advance' && distance(mission.target, at) < 5 ** 2) continue

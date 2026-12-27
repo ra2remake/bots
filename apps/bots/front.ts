@@ -11,6 +11,7 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
+import type { Roads } from './roads.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
 
@@ -20,7 +21,7 @@ export function claimable(d: Briefing['products'][string]) {
   return d.capturable && (d.group === 'civilian' || d.provides.includes('factory'))
 }
 
-function elevation(b: Briefing, r: Row) {
+export function elevation(b: Briefing, r: Point) {
   return parseInt((r.under ? b.underDeck?.[r.y * b.width + r.x]?.[1] : b.levels?.[r.y]?.[r.x]) ?? '0', 32)
 }
 
@@ -181,7 +182,7 @@ export function sightIndex(cells: readonly number[], size: number): Mask {
 
 // Test a bounded walk with the engine's own elevation and corner rules.
 // Cells outside the crop cannot supply a long detour through another base.
-export function localReach(
+export function localAreas(
   b: Briefing,
   from: Point,
   movement: string,
@@ -198,8 +199,13 @@ export function localReach(
   for (let y = 0; y < tiles.length; y++)
     for (let x = 0; x < width; x++) if (blocked(left + x, top + y)) obstacles.add(y * width + x)
   const local = regions(tiles, b.terrain, b.levels && crop(b.levels), movement, b.diagonal, obstacles)
-  const start = { x: from.x - left, y: from.y - top }
-  return (p: Point) => local(start, { x: p.x - left, y: p.y - top })
+  return (p: Point) => local.at({ x: p.x - left, y: p.y - top })
+}
+
+export function localReach(...args: Parameters<typeof localAreas>) {
+  const area = localAreas(...args)
+  const start = area(args[1])
+  return (p: Point) => start > 0 && area(p) === start
 }
 
 // Only immutable type data is common to different decisions and seats.
@@ -314,6 +320,7 @@ export function front(
   zones: (movement: string) => ReturnType<typeof regions>,
   send: Send,
   gaps: ReadonlySet<number>,
+  roads: Roads,
   states: Mask,
   { tag, my, types, count, has, profile }: ReturnType<typeof forces>,
   hostile: readonly Row[],
@@ -566,17 +573,10 @@ export function front(
   const reserve = (k: number) => {
     reserved.add(k)
     blocked().add(k)
-    foundations().add(k)
+    roads.reserve(k)
   }
-  // Ore and moving units block construction, but do not seal a driveway.
-  let solid: PlacementMask | undefined
-  const foundations = () =>
-    (solid ??= placementMask(
-      b,
-      rows.filter((r) => building(products[r.type]!)),
-      [],
-      changed,
-    ))
+  roads.observe(rows, changed)
+  const foundations = () => roads.foundations()
   // Idle vehicles often stop on the factory's only path out of a
   // crowded base. Stage them on distinct tiles within supporting fire.
   const stage = (r: Row) => {
@@ -610,8 +610,8 @@ export function front(
   const regroup = (r: Row, leavingFactory = false) => {
     // Raiding parties returning from across the map may need a long walk.
     // A new recruit clearing a factory door must stay on the near side.
-    const local = leavingFactory && contested ? shortRoute(r) : undefined
-    const dest = [...ring(home, 1, 1, 7)]
+    const local = leavingFactory ? shortRoute(r, contested ? 10 : 14) : undefined
+    let dest = [...ring(home, 1, 1, 7)]
       .filter(
         (p) =>
           distance(p, r) > 4 ** 2 &&
@@ -620,6 +620,16 @@ export function front(
           (!local || local(p)),
       )
       .sort((a, b) => distance(a, r) - distance(b, r))[0]
+    if (!dest && local) {
+      // A forward or captured factory may have no local route back to
+      // the yard. Park beside it in open space, never on the only road.
+      dest = [...ring(r, 1, 1, 5)].find(
+        (p) =>
+          local(p) &&
+          !blocked().has(p.y * b.width + p.x) &&
+          [...ring(p)].filter((q) => local(q) && !blocked().has(q.y * b.width + q.x)).length >= 4,
+      )
+    }
     if (dest) {
       blocked().add(dest.y * b.width + dest.x)
       move(r, dest)
@@ -643,7 +653,9 @@ export function front(
     blocked,
     layout,
     reserve,
+    reserved,
     foundations,
+    roads,
     style,
     tick,
     info,

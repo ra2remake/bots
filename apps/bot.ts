@@ -1,5 +1,6 @@
 import { Campaign } from './bots/campaign.js'
-import { claimable, front, forces, sightIndex } from './bots/front.js'
+import { Roads } from './bots/roads.js'
+import { claimable, front, forces, localReach, sightIndex } from './bots/front.js'
 import type { Strategy } from './bots/roster.js'
 import {
   partners,
@@ -8,6 +9,7 @@ import {
   footprint,
   building,
   ring,
+  siteClear,
 } from '@ra2remake/engine/modules/tactics/api.js'
 import type { BotSeat } from '@ra2remake/engine/apps/local-match.js'
 import type { Seat } from '@ra2remake/engine/packages/session/index.js'
@@ -59,17 +61,56 @@ export class Bot {
   private bases: readonly Point[] | undefined
   private departure = 0
   private attempts = 0
+  private replacement(unit: Row, rows: readonly Row[], h: NonNullable<Info['economy']>) {
+    const b = this.b
+    const type = b.products[unit.type]!.deploy
+    const box = b.products[type]
+    if (!box) return
+    const changed = new Set([...this.gaps, ...h.breached])
+    const busy = occupied(
+      b,
+      rows.filter((r) => r !== unit),
+      h.fields,
+      changed,
+      h.rubble,
+    )
+    const fixed = occupied(
+      b,
+      rows.filter((r) => building(b.products[r.type]!)),
+      [],
+      changed,
+    )
+    const reachable = localReach(b, unit, b.units[unit.type]!.movement, 10, (x, y) =>
+      fixed.has(y * b.width + x),
+    )
+    for (let radius = 1; radius <= 8; radius++)
+      for (const p of ring(unit, 1, 1, radius)) {
+        const at = { x: p.x - Math.floor(box.width / 2), y: p.y - Math.floor(box.height / 2) }
+        if (reachable(p) && siteClear(b, box, b.units[type]!.movement, at, busy)) return p
+      }
+    return undefined
+  }
   private plan(mcv: string) {
     const b = this.b,
       movement = b.units[mcv]!.movement,
       yard = b.products[mcv]!.deploy,
       d = b.products[yard]
-    if (
-      !d ||
-      !b.minerals.length ||
-      !b.starts.some((p) => b.starts.some((q) => p !== q && dist(p, q) < 196))
-    )
-      return b.starts
+    if (!d || !b.minerals.length) return b.starts
+    // Paired starts often share a plateau but have room for both yards.
+    // Only disperse a cluster or a pair too close to leave a building lane.
+    const crowded = (start: Point) => {
+      let nearby = 0
+      for (const p of b.starts) {
+        if (p === start || dist(p, start) >= 14 ** 2) continue
+        if (
+          (Math.abs(p.x - start.x) < d.width + 2 && Math.abs(p.y - start.y) < d.height + 2) ||
+          ++nearby >= 2
+        )
+          return true
+      }
+      return false
+    }
+    if (!b.starts.some(crowded)) return b.starts
     const plans = !this.gaps.size ? publicTerrain(b).bases : undefined
     const key = JSON.stringify([movement, d.width, d.height, b.units[yard]!.movement])
     const saved = plans?.get(key)
@@ -79,7 +120,7 @@ export class Bot {
     for (const p of b.sites)
       for (const c of footprint(p, b.products[p.type]!)) blocked.add(c.y * b.width + c.x)
     for (const start of b.starts) {
-      if (!b.starts.some((p) => p !== start && dist(start, p) < 196)) {
+      if (!crowded(start)) {
         sites.push(start)
         continue
       }
@@ -214,6 +255,7 @@ export class Bot {
     return this.regions(movement)(from, to)
   }
   readonly campaign: Campaign | undefined
+  readonly roads: Roads
   private readonly tanks = new Map<string, string>()
   private readonly oilMode: boolean
   constructor(
@@ -222,6 +264,7 @@ export class Bot {
     readonly cadence = 15,
     private readonly style: Strategy = 'classic',
   ) {
+    this.roads = new Roads(b, publicTerrain(b).zones)
     // The briefing is fixed. Keep the first tank in catalogue order
     // per side, including sides acquired through a captured factory.
     let yard = false,
@@ -380,12 +423,14 @@ export class Bot {
           send('order:move', { entity: unit.id, x: home.x, y: home.y })
         } else if (!yard && ++this.attempts > 2) {
           // The intended footprint may be occupied or new ore may have grown.
-          const dest = [...ring(unit, 1, 1, 3)].find(
-            (p) =>
-              this.connected(units[unit.type]!.movement, unit, p) &&
-              !rows.some((r) => r.x === p.x && r.y === p.y),
-          )
-          if (dest) send('order:move', { entity: unit.id, ...dest })
+          const dest = this.replacement(unit, rows, h)
+          if (dest) {
+            // Commit to the replacement. The cached opening plan is
+            // shared by all seats, so only replace this player's entry.
+            this.bases = bases.map((p, i) => (i === player - 1 ? dest : p))
+            this.departure = 0
+            send('order:move', { entity: unit.id, ...dest })
+          }
           this.attempts = 0
         } else send('order:deploy', { entity: unit.id })
       }
@@ -497,6 +542,7 @@ export class Bot {
       (mode) => this.regions(mode),
       send,
       this.gaps,
+      this.roads,
       mask,
       force,
       enemy,

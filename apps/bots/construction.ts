@@ -11,7 +11,7 @@ import {
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, localReach, outlet, vehicleOutlet, type Front } from './front.js'
+import { distance, localAreas, localReach, outlet, vehicleOutlet, type Front } from './front.js'
 import { alliedFront, deposits, groundFire, miningPosts } from './geography.js'
 
 // Measure the road across the direction of travel, including height
@@ -244,6 +244,43 @@ export function seaway(f: Front, allowTransport = false) {
   }
 }
 
+// A factory may still reach open space behind the base after the only
+// road to the front is sealed. Compare the roads entering a small square
+// before and after construction, including auto-linked sections of wall.
+// A pocket enclosed by the new building need not carry through traffic.
+function splitsRoad(f: Front, type: string, site: Point, movement: string, spans?: ReadonlySet<number>) {
+  const { b, products } = f
+  const box = products[type]!
+  const center = { x: site.x + Math.floor(box.width / 2), y: site.y + Math.floor(box.height / 2) }
+  const radius = Math.max(8, box.wallRange + 2)
+  const fixed = f.foundations()
+  const solid = (x: number, y: number) => fixed.has(y * b.width + x)
+  const after = localAreas(
+    b,
+    center,
+    movement,
+    radius,
+    (x, y) =>
+      solid(x, y) ||
+      !!spans?.has(y * b.width + x) ||
+      (x >= site.x && x < site.x + box.width && y >= site.y && y < site.y + box.height),
+  )
+  const exits = new Map<number, Point>()
+  for (const p of ring(center, 1, 1, radius)) {
+    const id = after(p)
+    if (id && !exits.has(id)) exits.set(id, p)
+  }
+  if (exits.size < 2) return false
+  const before = localAreas(b, center, movement, radius, solid)
+  const roads = new Set<number>()
+  for (const p of exits.values()) {
+    const id = before(p)
+    if (roads.has(id)) return true
+    roads.add(id)
+  }
+  return false
+}
+
 // A clear door can still lead to a cul-de-sac between a cliff and the base.
 // Test a bounded piece of terrain using the engine's elevation and corner rules.
 // Other factories with an already blocked exit must not freeze construction.
@@ -261,7 +298,7 @@ function factoryAccess(f: Front, type: string) {
     if (d.wallRange && box.unload) gates.push({ x: r.x + box.unload.x + 1, y: r.y + box.unload.y })
   }
   const factory = d.producers.includes('vehicle')
-  if (!factory && !d.unload && !gates.length) return
+  if (d.producers.includes('naval') && !gates.length) return
   const fixed = f.foundations()
   const radius = 14
   function open(gate: Point, site?: Point, spans?: ReadonlySet<number>, field?: Point) {
@@ -282,6 +319,7 @@ function factoryAccess(f: Front, type: string) {
   }
   const active = gates.filter((at) => open(at))
   return (site: Point, spans?: ReadonlySet<number>, field?: Point) => {
+    if (splitsRoad(f, type, site, movement, spans)) return Infinity
     for (const gate of active) {
       if (
         site.x > gate.x + radius + d.wallRange ||

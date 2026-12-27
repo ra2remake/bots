@@ -170,7 +170,13 @@ export function objectives(f: Front) {
     )
   }
   const targets = sites.map((r) => ({ r, cost: cost(r) })).sort((a, b) => a.cost - b.cost)
-  const first = targets[0]?.r
+  // A broken bridge may isolate only one of several opponents. Keep
+  // every site in the air/naval list, but send the land column to a
+  // connected front while the engineers work on the other one.
+  let first = targets[0]?.r
+  if (first && f.land && !f.connected('track', home, f.center(first))) {
+    first = targets.find(({ r }) => f.connected('track', home, f.center(r)))?.r ?? first
+  }
   if (first) f.objective = f.center(first)
   return targets.map((t) => t.r)
 }

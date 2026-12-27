@@ -492,6 +492,16 @@ export function garrison(f: Front) {
       }
     }
     if (!r.combat?.deployed) {
+      // A guard next to a jammed column must finish stepping aside.
+      // Otherwise it deploys again as soon as it passes a guard post.
+      if (
+        !f.threats.length &&
+        r.own!.order.kind === 'move' &&
+        f.armor.some((u) => u.own!.status?.pathBlocked && distance(u, r) <= 10 ** 2)
+      ) {
+        assigned.add(r.id)
+        continue
+      }
       // A guard already on the line owns its cell. Filtering occupied
       // stations before this test would send it to a new post every turn.
       if (stations.some((p) => distance(p, r) <= 2) || (f.threats.length && !r.own!.status?.mission)) {
@@ -720,6 +730,7 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     if (meta.effect === 'tractor' && building(products[victim.type]!)) return false
     if (gun.mode !== 'control' && !gun.damage) return false
     if (profile.tags.has('wave') && d.secondary === id) return false
+    if (!air && !f.roads.pursue(r, victim, id)) return false
     return (
       allowReposition ||
       !meta.minimum ||

@@ -328,6 +328,7 @@ export class Marshal {
         const dy = Math.max(0, victim.y - r.y, r.y - victim.y - box.height + 1)
         const dist = dx * dx + dy * dy
         if (dist > (range + 3) ** 2 || dist < (weapons[primary]!.minimum / CELL) ** 2) continue
+        if (this.staff.campaign && !this.staff.roads.pursue(r, victim, primary)) continue
         const target = units[victim.type]!
         if (d.waterTarget === 'surface' && target.tags.includes('submerged') && !victim.combat?.surfaced)
           continue
