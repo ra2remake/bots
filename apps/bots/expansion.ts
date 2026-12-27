@@ -1,6 +1,7 @@
 import { footprint, ring, siteClear } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
+import { clearance } from './column.js'
 import { distance, type Front } from './front.js'
 import { deposits, groundFire, isolated, miningPosts } from './geography.js'
 import { site } from './construction.js'
@@ -95,6 +96,37 @@ export function divertMiners(f: Front) {
     ) {
       f.issue(r, 'order:return')
       continue
+    }
+    // An empty Chrono Miner cannot teleport. Break contact under crossfire
+    // before picking a distant safe patch on the far side of the tanks.
+    if (
+      danger &&
+      !state?.cargo &&
+      r.hp < r.maxHp &&
+      f.tag(r.type, 'chrono') &&
+      distance(r, f.home) > 7 ** 2 &&
+      distance(r, f.home) < 24 ** 2 &&
+      !exposed(f.home) &&
+      exposed(m.target) &&
+      f.connected(f.units[r.type]!.movement, r, f.home)
+    ) {
+      let tanks = 0
+      for (const e of f.armedEnemies) {
+        const range = f.profile[e.type]!.range
+        if (!range) continue
+        const gap = Math.sqrt(distance(r, e))
+        // Keep a gap from any unit already firing and avoid crossing
+        // another gun on the way back to the base.
+        if (clearance(r, f.home, e) + 0.5 < Math.min(gap, range + 1)) {
+          tanks = 0
+          break
+        }
+        if (f.tag(e.type, 'tank') && gap <= range + 1) tanks++
+      }
+      if (tanks >= 2) {
+        f.move(r, f.home)
+        continue
+      }
     }
     // A safe destination is already an escape route. Redirecting again
     // because the truck is still under fire can alternate two nearby tiles.
