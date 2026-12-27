@@ -1,0 +1,387 @@
+import { placementMask } from '@ra2remake/engine/apps/briefing.js'
+import {
+  building,
+  chronoTransferTicks,
+  nearest,
+  ring,
+  type Point,
+  type Row,
+} from '@ra2remake/engine/modules/tactics/api.js'
+import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
+import { canFire } from './defense.js'
+import { distance, groundReach, type Front } from './front.js'
+import type { Briefing } from '../bot.js'
+
+type Muster = Point & { readyAt: number }
+type Assault = Point & { target: number; until: number; ids: number[]; shielded: boolean }
+const inside = (p: Point, q: Point, r = 1) => Math.max(Math.abs(p.x - q.x), Math.abs(p.y - q.y)) <= r
+
+function value(f: Front, r: Row) {
+  if (r.combat?.shield || r.combat?.construction?.reverse || r.combat?.c4) return 0
+  const d = f.products[r.type]!
+  if (!building(d)) return 0
+  if (f.tag(r.type, 'superweapon') || d.power >= 1000) return 145
+  if (d.provides.includes('tech')) return 130
+  if (d.power > 0) return 115
+  if (d.provides.includes('factory') || f.tag(r.type, 'yard')) return 110
+  if (d.producers.length || d.provides.includes('proc')) return 85
+  return 0
+}
+
+function chooseLanding(f: Front, origin: Point, group: Row[], targets: Row[]) {
+  const busy = placementMask(f.b, f.rows, [], undefined, f.h.rubble)
+  const guards = f.armedEnemies.flatMap((r) => {
+    if (r.combat?.missile || r.combat?.lifted || r.combat?.phasing) return []
+    const range = groundReach(f, r)
+    return range ? [{ r, range, d: f.products[r.type]! }] : []
+  })
+  let best: { at: Point; victim: Row; score: number } | undefined
+  // Members keep their offsets, including a partial last rank. Compare
+  // the actual landing squares across buildings before committing.
+  for (const victim of targets) {
+    const d = f.products[victim.type]!
+    const nearby = guards.filter(({ r }) => distance(r, victim) < 32 ** 2)
+    const importance = value(f, victim) + (1 - victim.hp / victim.maxHp) * 12
+    if (best && best.score >= importance) continue
+    for (const p of ring(victim, d.width, d.height, 4)) {
+      if (distance(origin, p) < 8 ** 2) continue
+      let score = importance
+      for (const { r, d: box, range } of nearby) {
+        if (distance(p, nearest(p, r, box)) > (range + 4) ** 2) continue
+        let exposed = 0
+        for (const u of group) {
+          const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
+          if (distance(q, nearest(q, r, box)) <= range ** 2) exposed++
+        }
+        score -= (12 + (26 * exposed) / group.length) * (box.group === 'infantry' ? 0.45 : 1)
+      }
+      if (best && score <= best.score) continue
+      if (
+        !group.every((u) => {
+          const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
+          const key = q.y * f.b.width + q.x,
+            tile = f.b.tiles[q.y]?.[q.x]
+          return (
+            tile &&
+            f.b.terrain[tile]![f.units[u.type]!.movement] &&
+            !busy.has(key) &&
+            f.visible(q) &&
+            (!f.b.bridgeStrength || (f.h.bridgeDamage[key] ?? 0) < f.b.bridgeStrength) &&
+            !f.h.hazards?.some((h) => h.until > f.tick && distance(q, h.at) <= (h.range + 1) ** 2)
+          )
+        })
+      )
+        continue
+      best = { at: p, victim, score }
+    }
+  }
+  return best
+}
+
+function assembleAt(f: Front, rows: Row[], range: number, existing?: Muster) {
+  const lead = rows[0]!
+  const blocked = placementMask(
+    f.b,
+    f.rows.filter((r) => !rows.includes(r)),
+    f.h.fields,
+    undefined,
+    f.h.rubble,
+  )
+  const move = f.units[lead.type]!.movement
+  const free = (at: Point) => {
+    for (let y = at.y - range; y <= at.y + range; y++)
+      for (let x = at.x - range; x <= at.x + range; x++)
+        if (!f.connected(move, lead, { x, y }) || blocked.has(y * f.b.width + x)) return false
+    return true
+  }
+  if (existing && free(existing)) {
+    const packed = rows.find(
+      (r) => rows.length >= 9 && rows.filter((u) => inside(r, u, range)).length === 9 && free(r),
+    )
+    return packed ? { x: packed.x, y: packed.y, readyAt: existing.readyAt } : existing
+  }
+  // Prefer a square already occupied by tanks. Do not use the refinery
+  // lane or build a formation across a ramp.
+  const pool = [
+    ...rows.slice(0, 12).flatMap((r) => [{ x: r.x, y: r.y }, ...ring(r)]),
+    ...ring(f.home, 1, 1, 8),
+    ...ring(f.home, 1, 1, 12),
+  ]
+  let best: Point | undefined,
+    score = -Infinity
+  for (const at of pool) {
+    if (
+      !free(at) ||
+      f.my.some(
+        (u) =>
+          (f.profile[u.type]!.refinery || f.profile[u.type]!.factory) &&
+          distance(f.center(u), at) < 5 ** 2,
+      )
+    )
+      continue
+    const n = rows.reduce((n, r) => n + Number(inside(at, r, range)), 0)
+    const s = 100 * n - distance(lead, at) * 0.1 - Math.abs(Math.sqrt(distance(f.home, at)) - 10)
+    if (s > score) {
+      score = s
+      best = at
+    }
+  }
+  return best && { x: best.x, y: best.y, readyAt: existing?.readyAt ?? f.tick }
+}
+
+// The staging square and the post-transfer order survive pause/resume.
+// Seat queries supply all membership, hazards and targeting information.
+export class StrikeGroup {
+  private muster: Muster | undefined
+  private assault: Assault | undefined
+  private retry = 0
+  save(): Json {
+    return {
+      muster: this.muster ? { ...this.muster } : null,
+      assault: this.assault ? { ...this.assault, ids: [...this.assault.ids] } : null,
+      retry: this.retry,
+    }
+  }
+  restore(raw: Json | undefined, b: Briefing) {
+    this.muster = undefined
+    this.assault = undefined
+    this.retry = 0
+    if (raw == null) return
+    check(record(raw), 'INVALID_STRIKE_GROUP')
+    const point = (o: Record<string, Json>) => ({
+      x: integer(o.x, 'x', 0, b.width - 1),
+      y: integer(o.y, 'y', 0, b.tiles.length - 1),
+    })
+    this.retry = integer(raw.retry ?? 0, 'retry')
+    const { muster, assault } = raw
+    if (muster != null) {
+      check(record(muster), 'INVALID_ASSEMBLY')
+      this.muster = { ...point(muster), readyAt: integer(muster.readyAt, 'readyAt') }
+    }
+    if (assault != null) {
+      check(record(assault) && Array.isArray(assault.ids), 'INVALID_ASSAULT')
+      check(assault.ids.length <= 9, 'INVALID_ASSAULT_SIZE')
+      this.assault = {
+        ...point(assault),
+        shielded: assault.shielded === true,
+        target: integer(assault.target, 'target', 1),
+        until: integer(assault.until, 'until'),
+        ids: assault.ids.map((id) => integer(id, 'tank', 1)),
+      }
+    }
+  }
+  direct(f: Front, group: Row[], at: Point, transfer = false, victim?: Row) {
+    const target =
+      victim ??
+      f.enemies
+        .filter((r) => value(f, r) && distance(at, r) <= 22 ** 2)
+        .sort(
+          (a, b) =>
+            value(f, b) - value(f, a) + 3 * (Math.sqrt(distance(at, a)) - Math.sqrt(distance(at, b))),
+        )[0]
+    if (!target) return
+    this.assault = {
+      x: at.x,
+      y: at.y,
+      ids: group.map((u) => u.id),
+      target: target.id,
+      shielded: !transfer,
+      until: f.tick + (transfer ? chronoTransferTicks + 450 : 750),
+    }
+  }
+  private follow(f: Front) {
+    const task = this.assault
+    if (!task) return
+    if (f.tick >= task.until) {
+      this.assault = undefined
+      return
+    }
+    const targets = f.enemies
+      .filter((e) => distance(task, e) < 23 ** 2 && value(f, e))
+      .sort(
+        (a, b) =>
+          Number(b.id === task.target) - Number(a.id === task.target) || value(f, b) - value(f, a),
+      )
+    for (const r of f.armor) {
+      if (
+        !task.ids.includes(r.id) ||
+        f.assigned.has(r.id) ||
+        distance(task, r) > 25 ** 2 ||
+        (task.shielded && !r.combat?.shield)
+      )
+        continue
+      const target = targets.find((e) => canFire(f, r, e))
+      if (!target) continue
+      const order = r.own!.order
+      f.assigned.add(r.id)
+      if (order.kind !== 'attack' || order.target !== target.id)
+        f.issue(r, 'order:attack', { target: target.id })
+    }
+  }
+  step(f: Front, wave: Set<number>, rescue: boolean) {
+    this.follow(f)
+    const caster = f.my.find((r) => {
+      const d = f.products[r.type]!
+      return (
+        d.special === 'teleport' &&
+        f.ready(r) &&
+        !r.own?.status?.abilityPaused &&
+        (r.own?.status?.charge ?? 0) >= d.charge - 2400
+      )
+    })
+    if (
+      !caster ||
+      rescue ||
+      f.h.low ||
+      f.tick < this.retry ||
+      f.threats.some((r) => {
+        if (!f.near(r)) return false
+        if (f.intruder(r)) return true
+        if (!f.armed(r)) return false
+        // A flyover should not break up a ground assault every time
+        // a fighter enters radar range. Keep a real screen on duty.
+        return (
+          f.units[r.type]!.movement !== 'air' ||
+          r.combat?.deployed ||
+          f.tag(r.type, 'bomber') ||
+          !f.my.some(
+            (u) =>
+              f.products[u.type]!.group === 'defense' &&
+              f.tag(u.type, 'antiair') &&
+              f.ready(u) &&
+              f.near(u),
+          )
+        )
+      })
+    ) {
+      this.muster = undefined
+      return
+    }
+    const { range, charge } = f.products[caster.type]!
+    const cap = Math.min(9, (2 * range + 1) ** 2)
+    const targets = f.enemies.filter((e) => value(f, e) > 0)
+    if (!targets.length) {
+      this.muster = undefined
+      return
+    }
+    const rows = f.armor
+      .filter(
+        (r) =>
+          !f.assigned.has(r.id) &&
+          !r.combat?.shield &&
+          !r.combat?.deployed &&
+          !r.own?.controllers &&
+          !r.own?.status?.mission &&
+          !f.tag(r.type, 'suicide') &&
+          !f.tag(r.type, 'organic') &&
+          !f.tag(r.type, 'robot') &&
+          (!f.tag(r.type, 'transport') || (f.tag(r.type, 'open') && r.combat?.passengers)) &&
+          (f.idle(r) || r.own!.order.kind === 'move') &&
+          distance(r, f.home) < 28 ** 2 &&
+          !wave.has(r.id) &&
+          r.hp * 2 >= r.maxHp,
+      )
+      .sort((a, b) => Number(f.tag(b.type, 'tank')) - Number(f.tag(a.type, 'tank')) || a.id - b.id)
+    const tank = f.find('vehicle', 'tank')
+    // Keep the last few vehicle slots for the drop even on an island.
+    if (
+      rows.length < cap &&
+      f.h.credits >= (rows.length >= 4 ? 350 : 1100) &&
+      (f.miners.length >= 2 || f.h.fundsPerPeriod > 0 || f.h.credits > 3500)
+    )
+      f.plan(tank)
+    if (!rows.length) {
+      this.muster = undefined
+      return
+    }
+    const at = assembleAt(f, rows, range, this.muster)
+    if (!at) return
+    // A pre-charge muster should not spend the waiting budget for the
+    // last two vehicles while the Chronosphere is still charging.
+    const remaining = charge - caster.own!.status!.charge
+    if (remaining > 0) at.readyAt = f.tick + remaining
+    const waited = f.tick - at.readyAt
+    if (waited > 3900) {
+      this.muster = undefined
+      this.retry = f.tick + 900
+      return
+    }
+    this.muster = at
+    const cells: Point[] = [{ x: at.x, y: at.y }]
+    for (let n = 1; n <= range; n++) cells.push(...ring(at, 1, 1, n))
+    const arrived = rows.filter((r) => inside(r, at, range))
+    const places = cells.filter((p) => !arrived.some((r) => !distance(p, r)))
+    for (const r of arrived) {
+      f.assigned.add(r.id)
+      const order = r.own!.order
+      if (order.kind === 'move') {
+        const i = places.findIndex((p) => !distance(p, order.destination))
+        if (i >= 0) {
+          places.splice(i, 1)
+          continue
+        }
+      }
+      if (!f.idle(r)) f.issue(r, 'order:stop')
+    }
+    const ready = arrived.every((r) => f.idle(r) && !r.combat?.moving)
+    // Give the factory time for the last rank. Keep a charge in reserve
+    // if the yard or a supply line is lost halfway through assembly.
+    const job = f.h.queues.vehicle[0]
+    const lastTank = job && f.tag(job.type, 'tank') && job.work >= f.products[job.type]!.time * 450
+    const full = rows.length >= cap || (rows.length === cap - 1 && lastTank)
+    const goal = Math.min(cap, waited >= 1950 ? 7 : waited >= (full ? 1350 : 750) ? 8 : 9)
+    if (caster.own!.status?.charge === charge && ready && arrived.length >= goal) {
+      const drop = chooseLanding(f, at, arrived, targets)
+      if (drop) {
+        f.issue(caster, 'order:special', {
+          fromX: at.x,
+          fromY: at.y,
+          x: drop.at.x,
+          y: drop.at.y,
+          anchor: arrived[0]!.id,
+        })
+        for (const r of arrived) wave.add(r.id)
+        this.direct(f, arrived, drop.at, true, drop.victim)
+        this.muster = undefined
+        return
+      }
+    }
+    // Seed the centre first, then give every tank its own remaining cell.
+    // Keep in-flight orders so the formation cannot oscillate as units pass.
+    const incoming = rows
+      .filter((r) => !inside(r, at, range))
+      .sort((a, b) => Number(!!a.own!.status?.pathBlocked) - Number(!!b.own!.status?.pathBlocked))
+    for (const r of incoming) {
+      const order = r.own!.order
+      if (order.kind !== 'move') continue
+      const i = places.findIndex((p) => !distance(p, order.destination))
+      if (i >= 0) {
+        places.splice(i, 1)
+        f.assigned.add(r.id)
+      }
+    }
+    // If the ninth tank cannot get through the occupied edge, slide
+    // a neighbour into the hole. The new opening faces the arriving
+    // tank. Never restart the wait budget or move a tank under fire.
+    const tail = incoming[0]
+    if (ready && arrived.length === cap - 1 && places.length === 1 && tail?.own?.status?.pathBlocked) {
+      const hole = places[0]!
+      const neighbour = arrived
+        .filter((u) => distance(u, hole) <= 2 && distance(u, tail) < distance(hole, tail))
+        .sort((a, b) => distance(a, tail) - distance(b, tail))[0]
+      if (neighbour) {
+        f.issue(neighbour, 'order:move', { x: hole.x, y: hole.y })
+        f.assigned.add(tail.id)
+        return
+      }
+    }
+    for (const r of incoming) {
+      if (!places.length) break
+      if (f.assigned.has(r.id)) continue
+      const i = places.findIndex((p) => f.connected(f.units[r.type]!.movement, r, p))
+      if (i < 0) continue
+      const p = places.splice(i, 1)[0]!
+      f.issue(r, 'order:move', { x: p.x, y: p.y })
+    }
+  }
+}

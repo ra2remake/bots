@@ -1,7 +1,8 @@
-import { placementMask } from '@ra2remake/engine/apps/briefing.js'
+import type { StrikeGroup } from './strike-group.js'
 import { CELL, building, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
+import { groundFire } from './geography.js'
 
 const inside = (at: Point, r: Point, range: number) =>
   Math.max(Math.abs(at.x - r.x), Math.abs(at.y - r.y)) <= range
@@ -28,13 +29,13 @@ function strikePriority(f: Front, r: Row) {
 
 // Iron Curtain and Chronosphere both hit a square, including allies.
 // Never sacrifice friendly infantry, miners or an MCV for a cast.
-function formation(f: Front, range: number, teleport: boolean) {
+function formation(f: Front, range: number, wave: Set<number>, waited: Map<number, number>) {
   const candidates = f.armor.filter(
     (r) =>
       !r.combat?.shield &&
       !r.combat?.phasing &&
       !r.own?.controllers &&
-      (!teleport || (f.idle(r) && !r.combat?.moving && !f.assigned.has(r.id))) &&
+      !f.tag(r.type, 'organic') &&
       r.own?.status?.mission?.kind !== 'service' &&
       r.own?.status?.mission?.kind !== 'enter' &&
       !f.tag(r.type, 'suicide') &&
@@ -44,22 +45,25 @@ function formation(f: Front, range: number, teleport: boolean) {
     (p) =>
       !building(f.products[p.type]!) &&
       !p.combat?.missile &&
-      (!teleport || (f.units[p.type]!.movement !== 'air' && !p.combat?.lifted)),
+      (f.units[p.type]!.movement !== 'air' || p.combat?.parked) &&
+      !p.combat?.lifted,
   )
   const eligible = new Set(candidates)
-  const sites = teleport ? [] : f.enemies.filter((r) => building(f.products[r.type]!))
+  const sites = f.enemies.filter((r) => building(f.products[r.type]!))
   let best: { origin: Point; group: Row[]; forward: boolean } | undefined,
     score = 0
   for (const r of candidates) {
     // A marching tank already belongs to the attack planner. Shield it
     // just before contact without cancelling or duplicating its orders.
     const forward =
-      !teleport &&
       distance(f.home, r) >= 18 ** 2 &&
-      (sites.some((e) => distance(e, r) <= 18 ** 2) ||
+      (sites.some(
+        (e) =>
+          distance(e, r) <= 18 ** 2 ||
+          (wave.has(r.id) && priority(f, e) > 0 && distance(e, r) <= 22 ** 2),
+      ) ||
         f.armedEnemies.some((e) => distance(e, r) <= 12 ** 2))
     if (
-      !teleport &&
       !forward &&
       (f.threats.length < 2 || !f.threats.some((e) => f.armed(e) && distance(e, r) <= 10 ** 2))
     )
@@ -69,10 +73,15 @@ function formation(f: Front, range: number, teleport: boolean) {
       if (!tile) continue
       const affected = mobile.filter((p) => inside(origin, p, range))
       if (!affected.length || affected.some((p) => !eligible.has(p))) continue
-      if (!teleport) {
-        if (sites.some((e) => inside(origin, nearest(origin, e, f.products[e.type]!), range))) continue
-        if (affected.length < 2 && (!forward || !sites.some((e) => distance(r, e) <= 10 ** 2))) continue
-      }
+      if (sites.some((e) => inside(origin, nearest(origin, e, f.products[e.type]!), range))) continue
+      if (
+        affected.length < 2 &&
+        (!forward ||
+          !sites.some((e) => distance(r, e) <= 8 ** 2) ||
+          candidates.some((p) => p !== r && distance(p, r) < 10 ** 2))
+      )
+        continue
+      if (!forward && f.threats.length < 3 && !f.threats.some((e) => f.attackers.has(e.id))) continue
       const value = affected.reduce((sum, p) => sum + f.units[p.type]!.cost + 600, forward ? 12000 : 0)
       if (value > score) {
         score = value
@@ -80,42 +89,64 @@ function formation(f: Front, range: number, teleport: boolean) {
       }
     }
   }
-  return best
-}
-
-function landing(f: Front, target: Row, origin: Point, group: Row[]) {
-  const d = f.products[target.type]!,
-    busy = placementMask(f.b, f.rows, []),
-    guards = f.armedEnemies
-  let best: Point | undefined,
-    risk = Infinity
-  for (const p of ring(target, d.width, d.height, 4)) {
-    if (distance(origin, p) < 8 ** 2 || !f.b.tiles[p.y]?.[p.x]) continue
-    const cells = group.map((r) => ({ x: p.x + r.x - origin.x, y: p.y + r.y - origin.y }))
-    if (
-      !cells.every((q, i) => {
-        const tile = f.b.tiles[q.y]?.[q.x],
-          key = q.y * f.b.width + q.x
-        return (
-          tile &&
-          f.b.terrain[tile]![f.units[group[i]!.type]!.movement] &&
-          !busy.has(key) &&
-          f.visible(q) &&
-          (!f.b.bridgeStrength || (f.h.bridgeDamage[key] ?? 0) < f.b.bridgeStrength)
-        )
-      })
+  if ((best && (!best.forward || best.group.length >= 3)) || candidates.length < 3) return best
+  // Close up a thin spearhead just outside a base. Should fighting start,
+  // shield the tanks already in reach instead of making them wait for help.
+  const lead =
+    !best &&
+    candidates.find(
+      (r) =>
+        wave.has(r.id) &&
+        !f.assigned.has(r.id) &&
+        !r.combat?.deployed &&
+        distance(r, f.home) >= 20 ** 2 &&
+        (distance(r, f.objective) <= 22 ** 2 ||
+          sites.some((s) => priority(f, s) > 0 && distance(r, s) <= 22 ** 2)),
     )
-      continue
-    const score = guards.reduce((s, e) => s + 100 / (1 + distance(p, e)), 0)
-    if (score < risk) {
-      risk = score
-      best = p
-    }
+  const at = best?.origin ?? (lead || undefined)
+  if (!at) return best
+  const group = best?.group ?? mobile.filter((r) => inside(at, r, range))
+  if (
+    group.some((r) => !eligible.has(r)) ||
+    sites.some((e) => distance(at, e) < 10 ** 2) ||
+    groundFire(f)(at, 2) ||
+    group.some((u) => f.assigned.has(u.id))
+  )
+    return best
+  const trailing = candidates
+    .filter(
+      (r) =>
+        !group.includes(r) &&
+        !f.assigned.has(r.id) &&
+        !r.combat?.deployed &&
+        !r.own!.status?.pathBlocked &&
+        r.own!.order.kind !== 'attack' &&
+        (wave.has(r.id) || distance(r, f.home) >= 22 ** 2) &&
+        distance(r, at) < 14 ** 2 &&
+        !groundFire(f)(r),
+    )
+    .sort((a, b) => distance(a, at) - distance(b, at))
+  if (!trailing.length || trailing.length + group.length < 3) return best
+  const since = Math.min(...group.map((r) => waited.get(r.id) ?? f.tick))
+  if (f.tick - since >= 180) return best
+  const slots = [at, ...ring(at)].filter((p) => !f.blocked().has(p.y * f.b.width + p.x))
+  let incoming = false
+  for (const r of trailing.slice(0, 3)) {
+    const i = slots.findIndex((p) => f.connected(f.units[r.type]!.movement, r, p))
+    if (i < 0) continue
+    f.move(r, slots.splice(i, 1)[0]!)
+    incoming = true
   }
-  return best
+  if (!incoming) return best
+  for (const r of group) {
+    waited.set(r.id, since)
+    if (f.idle(r)) f.assigned.add(r.id)
+    else f.issue(r, 'order:stop')
+  }
+  return undefined
 }
 
-export function abilities(f: Front) {
+export function abilities(f: Front, strike: StrikeGroup, wave: Set<number>, waited: Map<number, number>) {
   const { my, products, h, ready, issue, objective, enemies, center } = f
   const charged = my.filter((r) => {
     const d = products[r.type]!
@@ -161,61 +192,13 @@ export function abilities(f: Front) {
       issue(r, 'order:special', { x: at.x, y: at.y })
       used.add(special)
     }
-    if (special === 'shield' || special === 'teleport') {
-      const teleport = special === 'teleport'
-      if (teleport && (f.threats.length || !assets().length)) continue
-      const group = formation(f, range, teleport)
+    if (special === 'shield') {
+      const group = formation(f, range, wave, waited)
       if (!group) continue
-      const { origin } = group
-      if (!teleport) {
-        cast(origin)
-        if (group.forward) for (const u of group.group) deployed.push(u.id)
-        continue
-      }
-      if (group.group.length < 2 && !group.group.some((unit) => unit.combat?.passengers)) {
-        const lead = group.group[0]!
-        const partner = f.armor
-          .filter(
-            (u) =>
-              u !== lead &&
-              !f.assigned.has(u.id) &&
-              f.idle(u) &&
-              !u.combat?.moving &&
-              !f.tag(u.type, 'transport') &&
-              f.connected(f.units[u.type]!.movement, u, lead) &&
-              distance(u, lead) < 18 ** 2,
-          )
-          .sort((a, b) => distance(a, lead) - distance(b, lead))[0]
-        if (partner) {
-          const spot = [...ring(lead, 1, 1)].find(
-            (p) =>
-              f.connected(f.units[partner.type]!.movement, partner, p) &&
-              !f.rows.some((u) => u.x === p.x && u.y === p.y),
-          )
-          if (spot) {
-            f.assigned.add(lead.id)
-            if (lead.own!.order.kind === 'move') f.issue(lead, 'order:stop')
-            f.move(partner, spot)
-          }
-        }
-        continue
-      }
-      for (const target of assets()) {
-        const at = landing(f, target, origin, group.group)
-        if (!at) continue
-        issue(r, 'order:special', {
-          fromX: origin.x,
-          fromY: origin.y,
-          x: at.x,
-          y: at.y,
-          anchor: group.group[0]!.id,
-        })
-        used.add(special)
-        for (const u of group.group) {
-          f.assigned.add(u.id)
-          deployed.push(u.id)
-        }
-        break
+      cast(group.origin)
+      if (group.forward) {
+        for (const u of group.group) deployed.push(u.id)
+        strike.direct(f, group.group, group.origin)
       }
       continue
     }

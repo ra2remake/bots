@@ -71,6 +71,7 @@ export class Marshal {
             !this.staff.campaign!.assigned.has(r.id),
         ),
         enemy,
+        h.bridgeDamage,
       )
       for (const order of proposed)
         if (!handled.has(Number(order.payload.entity))) this.seat.input.submit(order)
@@ -284,7 +285,11 @@ export class Marshal {
   }
   // Prioritize targets already in range. Nearby units converge on exposed
   // defenses and wounded combatants without pursuing distant contacts.
-  private focus(army: readonly Row[], enemy: readonly Row[]) {
+  private focus(
+    army: readonly Row[],
+    enemy: readonly Row[],
+    bridgeDamage?: Readonly<Record<number, number>>,
+  ) {
     const { units, products, guns, weapons } = this.b
     const handled = new Set<number>()
     for (const r of army) {
@@ -312,7 +317,7 @@ export class Marshal {
       for (const victim of enemy) {
         if (
           victim.combat?.shield ||
-          !validMatchup(this.b, r, victim) ||
+          !validMatchup(this.b, r, victim, bridgeDamage) ||
           victim.combat?.lifted ||
           victim.combat?.landing ||
           (units[victim.type]!.movement === 'air' && !victim.combat?.parked)

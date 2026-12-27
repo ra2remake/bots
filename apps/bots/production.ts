@@ -127,7 +127,7 @@ export function produce(
   yr: boolean,
   researching: boolean,
   oil: boolean,
-  air: boolean,
+  airStrength: number,
   request: Requests,
   ferry: boolean,
   dockReady: (id: string) => boolean,
@@ -157,6 +157,7 @@ export function produce(
     soviet = h.faction === 'soviet',
     yuri = h.faction === 'yuri'
   const rich = stock >= 5500
+  const air = airStrength > 0
   const bombardment = !!f.siegeFleet.length || f.enemies.some((r) => r.combat?.missile)
   const danger = threats.length > 0
   const rush = threats.filter((r) => products[r.type]!.group === 'infantry').length
@@ -176,7 +177,19 @@ export function produce(
   const buildingIncome = !!h.queues.structure.some((j) => f.provides(j.type, 'proc'))
   const growAllied = allies && yr && land
   const distantDuel = longApproach(f)
-  const deferEmplacements = distantDuel && mobilize && !danger && !bombardment
+  // On a sealed island keep the naval lane and the strike force funded.
+  // Save a heavy emplacement for an actual landing or a nearby incursion.
+  const isolated =
+    !land &&
+    !danger &&
+    !f.enemies.some(
+      (r) =>
+        f.profile[r.type]!.combatant &&
+        !products[r.type]!.marine &&
+        units[r.type]!.movement !== 'air' &&
+        distance(f.home, r) < 28 ** 2,
+    )
+  const deferEmplacements = isolated || (distantDuel && mobilize && !danger && !bombardment)
   const miner = choices.find(
     (id) =>
       products[id]!.group === 'vehicle' &&
@@ -246,7 +259,12 @@ export function produce(
   const support = superweapon(soviet ? 'shield' : yuri ? 'mutate' : 'teleport')
   const strike = superweapon(soviet ? 'strike' : allies ? 'storm' : 'control')
   const safe = !danger && !h.low && income && (force.length >= 5 || !land)
-  const wantSupport = support && safe && stock >= 2700 && (soviet || (yuri ? rich : armor.length >= 2))
+  const wantSupport =
+    support &&
+    safe &&
+    stock >= 2700 &&
+    (soviet || (yuri ? rich : armor.length >= 2 || (!land && factories && rich)))
+  const earlySupport = wantSupport && allies && tech && rich && (workers >= 2 || oil || stock >= 11000)
   const wantStrike = strike && safe && stock >= 6500 && !wantSupport
   const satellite =
     allies &&
@@ -259,7 +277,9 @@ export function produce(
       ? find('defense', 'satellite')
       : undefined
   const gap =
-    allies && tech && rich && !danger && !h.low && !count('gap') ? find('defense', 'gap') : undefined
+    allies && tech && rich && land && !danger && !h.low && !count('gap')
+      ? find('defense', 'gap')
+      : undefined
   const navalBase = my.some((r) => products[r.type]!.producers.includes('naval'))
   const wantShips =
     naval &&
@@ -307,20 +327,39 @@ export function produce(
       ? bunker
       : undefined
   const guard = shelter ?? cheap
+  // A rear drop is already inside the AA screen. Cover the blind side
+  // with a cheap gun rather than waiting for a costly turret or bunker.
+  if (
+    cheap &&
+    rush >= 3 &&
+    income &&
+    !needPower(cheap) &&
+    !h.queues.defense.length &&
+    guards.length < 4
+  ) {
+    const drop = threats.filter(
+      (r) =>
+        products[r.type]!.group === 'infantry' &&
+        units[r.type]!.movement !== 'air' &&
+        distance(r, f.home) < 10 ** 2 &&
+        f.armed(r),
+    )
+    if (drop.length >= 3 && !guards.some((u) => f.armed(u) && drop.some((r) => distance(u, r) <= 5 ** 2)))
+      plan(cheap)
+  }
   const airCover = my.filter(
     (r) => products[r.type]!.group === 'defense' && tag(r.type, 'antiair'),
   ).length
-  const heavy = f.enemies.some(
-    (r) =>
-      tag(r.type, 'bomber') ||
-      (products[r.type]!.faction === 'soviet' && (f.provides(r.type, 'tech') || tag(r.type, 'yard'))),
-  )
-  const needAA =
-    (air && airCover < (bombardment ? 4 : allies && heavy ? 5 : 2)) ||
-    (allies && radar && stock >= 1200 && airCover < (tech && heavy ? 4 : 1))
+  const heavy = airStrength >= 4
+  const coverage = Math.min(4, Math.max(bombardment ? 2 : 0, Math.ceil(airStrength / 3)))
+  const needAA = airCover < coverage
   const prism = find('defense', 'prism')
   const wantPrism =
-    !deferEmplacements && prism && !wantCannon && stock >= 1100 && numbers(prism) < (rich ? 3 : 2)
+    (!deferEmplacements || (isolated && rich && !numbers(prism))) &&
+    prism &&
+    !wantCannon &&
+    stock >= 1100 &&
+    numbers(prism) < (rich ? 3 : 2)
       ? prism
       : undefined
   const selling = !oil && recycle(f, e)
@@ -395,6 +434,7 @@ export function produce(
       (needAA ? aa : undefined) ??
       f.queue.get('defense') ??
       satellite ??
+      (earlySupport ? support : undefined) ??
       gap ??
       wantCannon ??
       wantPrism ??
@@ -519,6 +559,7 @@ export function produce(
   if (wantCannon && !numbers(wantCannon) && !needPower(wantCannon) && (!air || airCover)) plan(wantCannon)
   if (needAA && stock >= 700 && !needPower(aa)) plan(aa)
   if (satellite && !needPower(satellite)) plan(satellite)
+  if (earlySupport && !needPower(support)) plan(support)
   if (gap && !needPower(gap)) plan(gap)
   if (wantCannon && !needPower(wantCannon)) plan(wantCannon)
   if (wantPrism && !needPower(wantPrism)) plan(wantPrism)
@@ -663,6 +704,20 @@ export function produce(
     const capital = ships.filter((r) => tag(r.type, 'artillery')).length
     const escort = allies ? 'dest' : 'sub'
     const screenSize = Math.min(4, Math.max(2, capital + 1))
+    // Get a detector into the water before committing the whole lane
+    // to a carrier while hostile submarines are already in production.
+    if (
+      allies &&
+      !land &&
+      !ships.length &&
+      choices.includes(escort) &&
+      f.enemies.some(
+        (e) =>
+          tag(e.type, 'submerged') ||
+          (products[e.type]!.faction !== 'allies' && products[e.type]!.producers.includes('naval')),
+      )
+    )
+      plan(escort)
     if (bombardment || capital) {
       if (choices.includes(escort) && numbers(escort) < (bombardment ? screenSize : 1)) plan(escort)
       if (allies && count('dolphin') < (bombardment ? 2 : 1)) plan(find('naval', 'dolphin'))

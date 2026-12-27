@@ -6,10 +6,42 @@ import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
-// A parked plane is still ineligible for the magnetic beam. A planted
-// charge also locks out a second demolition order on the same structure.
-export function validMatchup(b: Briefing, r: Row, target: Row) {
+function elevation(b: Briefing, r: Row) {
+  return parseInt((r.under ? b.underDeck?.[r.y * b.width + r.x]?.[1] : b.levels?.[r.y]?.[r.x]) ?? '0', 32)
+}
+
+// A beached amphibious transport and a tank hovering over water do not
+// have the same weapon domain as a ship. Use the actual terrain layer.
+export function overWater(b: Briefing, r: Row, damage?: Readonly<Record<number, number>>) {
+  const key = r.y * b.width + r.x
+  const broken = b.bridgeStrength && (damage?.[key] ?? 0) >= b.bridgeStrength
+  const tile = r.under || broken ? b.underDeck?.[key]?.[0] : b.tiles[r.y]?.[r.x]
+  return (
+    (b.products[r.type]!.marine && !b.units[r.type]!.tags.includes('amphibious')) ||
+    (!!tile && b.terrain[tile]!.marine)
+  )
+}
+
+export function validMatchup(
+  b: Briefing,
+  r: Row,
+  target: Row,
+  damage?: Readonly<Record<number, number>>,
+) {
   if (r.combat?.leaping || target.combat?.leaping) return false
+  // Direct fire cannot pass through a raised deck. Ground vehicles
+  // on its low approach can still shoot into the underpass.
+  if (!!r.under !== !!target.under) {
+    const low = r.under ? r : target
+    const high = r.under ? target : r
+    if (
+      high.combat?.lifted ||
+      high.combat?.landing ||
+      (b.units[high.type]!.movement === 'air' && !high.combat?.parked) ||
+      elevation(b, high) > elevation(b, low) + 1
+    )
+      return false
+  }
   const type = r.type
   // A deployed Desolator can only sustain or fold its field. Leave it
   // available to the radiation planner even during a transport raid.
@@ -22,30 +54,42 @@ export function validMatchup(b: Briefing, r: Row, target: Row) {
     return false
   const aboard = r.own?.status?.firstPassenger
   const vehicle = b.products[type]!
+  const air =
+    target.combat?.landing ||
+    target.combat?.lifted ||
+    (b.units[target.type]!.movement === 'air' && !target.combat?.parked)
+  // A target on hover tracks can enter or leave water mid-pursuit.
+  // Apply the terrain rule even in the strategy's final focus pass.
+  if (
+    !air &&
+    (vehicle.waterTarget === 'never' || vehicle.landTarget === 'never') &&
+    (overWater(b, target, damage) ? vehicle.waterTarget : vehicle.landTarget) === 'never'
+  )
+    return false
   if (aboard && vehicle.passengerWeapons.length) {
     const mode = b.products[aboard]!.passengerMode
     const id =
       (r.combat?.rank === 2 && vehicle.elitePassengerWeapons[mode]) || vehicle.passengerWeapons[mode]
     if (id) {
       const w = b.weapons[id]!
-      const air =
-        target.combat?.landing || (b.units[target.type]!.movement === 'air' && !target.combat?.parked)
-      if (w.effect === 'drone-repair' || (air ? !w.air : !w.ground)) return false
+      if (
+        w.effect === 'drone-repair' ||
+        (air ? !w.air : !w.ground) ||
+        !b.guns[id]?.verses[b.units[target.type]!.armor]
+      )
+        return false
     }
   }
   const d = b.products[target.type]!
   if (building(d)) return !(target.combat?.c4 && b.products[type]!.demolition)
   const u = b.units[target.type]!
-  // Boris can shoot infantry on shore, but his secondary is a designator
-  // for buildings. Do not infer damage against hulls from the rifle.
-  if (
-    d.marine &&
-    vehicle.waterTarget === 'hull-secondary' &&
-    !u.tags.includes('organic') &&
-    !u.tags.includes('amphibious') &&
-    !b.guns[vehicle.secondary]?.verses[u.armor]
-  )
-    return false
+  // At sea only ship hulls get the secondary. In particular Tanya
+  // cannot plant a charge on a Robot Tank until it reaches land.
+  if (vehicle.waterTarget === 'hull-secondary' && overWater(b, target, damage)) {
+    const hull = d.marine && !u.tags.includes('organic') && !u.tags.includes('amphibious')
+    const gun = hull ? vehicle.secondary : b.units[type]!.weapons[0]
+    if (!gun || !b.guns[gun]?.verses[u.armor]) return false
+  }
   if (!b.units[type]!.tags.includes('magnet')) return true
   return (
     u.movement !== 'air' && (d.group === 'vehicle' || d.group === 'naval') && !u.tags.includes('organic')
@@ -60,9 +104,7 @@ export function airReach(b: Briefing, r: Row, target: Row, range: number) {
     b.weapons[missile.weapon]?.flight?.course?.initialPitch !== undefined
   )
     return false
-  const height = (u: Row) =>
-    (u.combat?.missile?.lift ?? u.combat?.altitude ?? 0) +
-    104 * parseInt(b.levels?.[u.y]?.[u.x] ?? '0', 32)
+  const height = (u: Row) => (u.combat?.missile?.lift ?? u.combat?.altitude ?? 0) + 104 * elevation(b, u)
   return 100 * Math.abs(height(r) - height(target)) <= range
 }
 // The door can be several cells inside a ramp. Count through the
@@ -265,7 +307,13 @@ export function front(
           !h.eliminatedPlayers.includes(r.owner),
       )
     : []
-  const choices = h.available.filter((id) => !h.locked[id])
+  // Passengers are absent from the map count. In particular an unload
+  // can restore a unique hero before a queue order in the same batch.
+  const choices = h.available.filter(
+    (id) =>
+      !h.locked[id] &&
+      (products[id]!.limit !== 1 || !my.some((r) => r.own?.status?.firstPassenger === id)),
+  )
   if (sides.size > 1)
     choices.sort(
       (a, b) => Number(products[b]!.faction === faction) - Number(products[a]!.faction === faction),
@@ -410,19 +458,33 @@ export function front(
   const visible = (at: Point) => inSight(at.y * b.width + at.x)
   const changed = h.breached.length ? new Set([...gaps, ...h.breached]) : gaps
   let busy: PlacementMask | undefined
-  const blocked = () => {
-    if (!busy) {
-      busy = placementMask(b, rows, h.fields, changed, h.rubble)
-      // The briefing supplies only unseen ore. With full satellite
-      // coverage the seat's own field list already covers the whole map.
-      if (!blind || h.blind.length)
-        for (let i = 0; i < b.minerals.length; i++) {
-          const p = b.minerals[i]!
-          const k = p.y * b.width + p.x
-          if (!inSight(k)) busy.add(k)
-        }
-    }
-    return busy
+  // The second construction lane must also honour a site reserved by
+  // the first, even when testing a layout after moving friendly units.
+  const reserved = new Set<number>()
+  const layout = (occupants: readonly Row[]) => {
+    const mask = placementMask(b, occupants, h.fields, changed, h.rubble)
+    for (const k of reserved) mask.add(k)
+    // Grounded transports and deployed gunships occupy a ground tile
+    // even though their movement type is air.
+    for (const r of occupants)
+      if (
+        r.combat?.parked &&
+        units[r.type]!.movement === 'air' &&
+        (tag(r.type, 'deploy-to-land') || tag(r.type, 'transport'))
+      )
+        mask.add(r.y * b.width + r.x)
+    if (!blind || h.blind.length)
+      for (const p of b.minerals) {
+        const k = p.y * b.width + p.x
+        if (!inSight(k)) mask.add(k)
+      }
+    return mask
+  }
+  const blocked = () => (busy ??= layout(rows))
+  const reserve = (k: number) => {
+    reserved.add(k)
+    blocked().add(k)
+    foundations().add(k)
   }
   // Ore and moving units block construction, but do not seal a driveway.
   let solid: PlacementMask | undefined
@@ -481,6 +543,8 @@ export function front(
     stage,
     regroup,
     blocked,
+    layout,
+    reserve,
     foundations,
     style,
     tick,
@@ -532,3 +596,10 @@ export function front(
   }
 }
 export type Front = ReturnType<typeof front>
+
+// A bunker or urban garrison need not have a weapon of its own. The
+// exact passenger weapons are not public. Allow for infantry firing out.
+export function groundReach(f: Front, r: Row) {
+  const crew = r.combat?.passengers && (f.tag(r.type, 'open') || f.tag(r.type, 'garrison'))
+  return Math.max(f.profile[r.type]!.range, crew ? 7 : 0)
+}

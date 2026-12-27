@@ -183,6 +183,7 @@ export class Recon {
   private runner = 0
   private nextScout = 0
   private nextGuard = 0
+  private raidAfter = 0
   save(): Json {
     return {
       tasks: [...this.tasks].map(([id, a]) => [id, a.site, a.until]),
@@ -194,6 +195,7 @@ export class Recon {
       runner: this.runner,
       nextScout: this.nextScout,
       nextGuard: this.nextGuard,
+      raidAfter: this.raidAfter,
     }
   }
   restore(data: Json) {
@@ -245,6 +247,53 @@ export class Recon {
     this.runner = integer(data.runner ?? 0, 'runner')
     this.nextScout = integer(data.nextScout, 'nextScout')
     this.nextGuard = integer(data.nextGuard, 'nextGuard')
+    this.raidAfter = integer(data.raidAfter ?? 0, 'raidAfter')
+  }
+
+  // One early foot raid against a visible, open neighbour. A failed
+  // attempt is not a standing order to feed the same dog more engineers.
+  private rush(f: Front) {
+    const { h, tick, home, tag } = f
+    if (
+      tick < this.raidAfter ||
+      tick > 6500 ||
+      !f.has('barracks') ||
+      f.threats.length >= 2 ||
+      !f.starts.some((p) => distance(home, p) <= 34 ** 2 && f.connected('foot', home, p))
+    )
+      return
+    const crew = f.my.filter((u) => tag(u.type, 'engineer') && !f.assigned.has(u.id))
+    const engineer = crew.find((u) => f.ready(u) && f.idle(u) && f.near(u) && !this.tasks.has(u.id))
+    if (!engineer && (crew.length || h.credits < 2200 || h.queues.infantry.length)) return
+    const rank = (r: Row) =>
+      tag(r.type, 'yard') ? 3 : f.products[r.type]!.power > 0 ? 2 : tag(r.type, 'refinery') ? 1 : 0
+    const route = passage(f, 'foot', 'engineer')
+    const from = engineer ?? home
+    const targets = f.enemies
+      .filter(
+        (r) =>
+          distance(home, r) <= 35 ** 2 &&
+          rank(r) > 0 &&
+          f.products[r.type]!.capturable &&
+          !r.combat?.shield &&
+          !r.combat?.construction?.reverse &&
+          !r.combat?.controlled &&
+          !r.combat?.c4 &&
+          !f.teammates.some((u) => tag(u.type, 'engineer') && distance(u, r) < 9 ** 2),
+      )
+      .sort((a, b) => rank(b) - rank(a) || distance(from, a) - distance(from, b))
+    for (const target of targets) {
+      const d = f.products[target.type]!
+      const edge = [...ring(target, d.width, d.height)]
+        .sort((a, b) => distance(from, a) - distance(from, b))
+        .find((p) => !f.foundations().has(p.y * f.b.width + p.x) && route(from, p) === p)
+      if (!edge) continue
+      if (engineer) {
+        f.issue(engineer, 'order:enter', { target: target.id })
+        this.raidAfter = tick + 4200
+      } else f.plan(f.find('infantry', 'engineer'))
+      return
+    }
   }
 
   step(f: Front, oil: boolean, repair: boolean, reserve: boolean, tryEntry: TryEntry) {
@@ -268,6 +317,7 @@ export class Recon {
       ready,
     } = f
     const origin = JSON.stringify([home, ...starts])
+    if (!reserve && !oil && !repair) this.rush(f)
     // A lost scout's last sighting can still inform a flank. Clear any
     // contact contradicted by fresh vision. Never issue orders by memory.
     for (const [id, d] of this.cover) if (tick >= d.until || visible(d.at)) this.cover.delete(id)
@@ -299,11 +349,18 @@ export class Recon {
       if (target) this.surveyed.delete(site.key)
       // Do not spend an endless stream of engineers trading the same derrick.
       if (target?.owner && oil && h.fundsPerPeriod && (h.credits < 1600 || f.force.length < 3)) continue
-      if (target?.owner && !oil && (h.credits < 3000 || distance(home, site) > 50 ** 2 || tick < 7500))
+      const reclaim = !!target?.owner && tag(site.type, 'tech-site')
+      if (
+        target?.owner &&
+        !oil &&
+        (h.credits < (reclaim ? 950 : 2000) ||
+          distance(home, site) > (reclaim ? 85 : 50) ** 2 ||
+          tick < (reclaim ? 1800 : 5500))
+      )
         continue
       if (this.surveyed.has(site.key) || (this.avoid.get(site.key) ?? 0) > tick) continue
       if (oil && !products[site.type]!.income && h.fundsPerPeriod === 0) continue
-      if (site.score > (oil ? 85 : tick < 9000 ? 25 : 55)) continue
+      if (site.score > (oil ? 85 : reclaim ? 65 : tick < 9000 ? 25 : 55)) continue
       const danger = enemies.some((r) => f.armed(r) && distance(site, r) < 11 ** 2 && r !== target)
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
       if (!route(home, site.approach)) continue
@@ -323,6 +380,9 @@ export class Recon {
       }
       available.push(site)
     }
+    const priorityOf = (s: Site) =>
+      s.score - (contacts.get(s.key)?.owner && tag(s.type, 'tech-site') ? 18 : 0)
+    available.sort((a, b) => priorityOf(a) - priorityOf(b))
     const engineers = my.filter((r) => tag(r.type, 'engineer'))
     // Reserve one nearby site per allied engineer on approach. Allied
     // orders are private, so use only visible positions and motion.
@@ -411,6 +471,8 @@ export class Recon {
       else move(r, site.approach)
     }
     const want = available.find((s) => !used.has(s.key))
+    const recapture =
+      want && contacts.get(want.key)?.owner && tag(want.type, 'tech-site') && !f.threats.length
     const localOil =
       want && products[want.type]!.income && distance(want, home) < 33 ** 2 && h.credits > 3200
     // A stranded landing party cannot claim a mainland site. Only count
@@ -423,12 +485,14 @@ export class Recon {
       !!want &&
       !reserveForMiner &&
       (oil ||
+        recapture ||
         localOil ||
         tick > 7500 ||
         (!localCrew && this.nextScout === 0 && !!products[want.type]!.income) ||
         f.force.length >= screen) &&
       localCrew < (oil ? 3 : tick < 7800 && !localOil ? 1 : 2) &&
-      (oil || (h.credits > 1700 && (!f.threats.length || !!products[want.type]!.income)))
+      (oil ||
+        (h.credits > (recapture ? 1100 : 1700) && (!f.threats.length || !!products[want.type]!.income)))
     const scout = find('infantry', 'scout')
     const dogs = my.filter((r) => tag(r.type, 'scout'))
     if (tick % 90 === 0 && !h.satellite) {

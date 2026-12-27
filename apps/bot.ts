@@ -15,7 +15,7 @@ import { check, integer, record } from '@ra2remake/engine/packages/contracts/dat
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import type { Info, Row, Signal, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
-import { site } from './bots/construction.js'
+import { makeRoom, site } from './bots/construction.js'
 import { passage } from './bots/routes.js'
 import { emergencySale, oilRecovery } from './bots/economy.js'
 import { occupied } from '@ra2remake/engine/apps/briefing.js'
@@ -51,6 +51,7 @@ function publicTerrain(b: Briefing) {
 
 export class Bot {
   private readonly tried = new Set<string>()
+  private readonly clearing = new Map<Lane, number>()
   private readonly objectives = new Map<number, Point>()
   private readonly expedition = new Set<number>()
   // In a land rush the advertised slots may all be on one ridge. Plan
@@ -242,6 +243,7 @@ export class Bot {
     return {
       ...(this.campaign ? { campaign: this.campaign.save() } : {}),
       tried: [...this.tried],
+      ...(this.clearing.size && { clearing: [...this.clearing] }),
       objectives: [...this.objectives].map(([id, p]) => [id, ...xy(p)]),
       expedition: [...this.expedition],
       bases: this.bases?.map(xy) ?? null,
@@ -297,6 +299,12 @@ export class Bot {
       this.objectives.set(integer(id, 'target', 1), point(at))
     }
     this.tried.clear()
+    this.clearing.clear()
+    for (const item of list(data.clearing ?? [])) {
+      const [lane, start] = list(item)
+      check(lane === 'structure' || lane === 'defense', 'INVALID_CLEARING')
+      this.clearing.set(lane, integer(start, 'start'))
+    }
     for (const item of list(data.tried)) {
       check(typeof item === 'string', 'INVALID_BOT_SITE')
       this.tried.add(item)
@@ -493,18 +501,41 @@ export class Bot {
       force,
       enemy,
     )
+    if (this.tried.size && this.campaign)
+      for (const r of my)
+        if (building(products[r.type]!)) this.tried.delete(r.type + ':' + (r.y * b.width + r.x))
     for (const lane of ['structure', 'defense'] as const) {
       const head = job(lane)
-      if (!head || head.work < products[head.type]!.time * 1000) continue
-      const at = site(field, head.type, !!this.campaign, this.tried)
+      if (!head || head.work < products[head.type]!.time * 1000) {
+        this.clearing.delete(lane)
+        continue
+      }
+      let at = site(field, head.type, !!this.campaign, this.tried)
+      const wall = role(head.type, 'wall')
+      const start = this.clearing.get(lane) ?? tick
+      if (
+        this.campaign &&
+        (!at || wall) &&
+        tick - start < 450 &&
+        makeRoom(field, head.type, this.tried)
+      ) {
+        this.clearing.set(lane, start)
+        continue
+      }
+      // A paid corner can disappear between two decisions before we
+      // observe its completion. Retry a lone legal breach once, only
+      // after exhausting alternatives, never indefinitely on a bad cell.
+      if (this.campaign && wall && !at && this.tried.size && !this.clearing.has(lane)) {
+        at = site(field, head.type, true)
+        if (at) this.clearing.set(lane, tick)
+      } else this.clearing.delete(lane)
       if (at) {
-        if (!role(head.type, 'wall')) this.tried.add(head.type + ':' + (at.y * b.width + at.x))
+        if (this.campaign || !wall) this.tried.add(head.type + ':' + (at.y * b.width + at.x))
         // A defense and a structure may finish in the same step.
         if (this.campaign)
           for (const p of footprint(at, products[head.type]!)) {
             const key = p.y * b.width + p.x
-            field.blocked().add(key)
-            field.foundations().add(key)
+            field.reserve(key)
           }
         send('build:place', { type: head.type, ...at })
       } else {
@@ -554,6 +585,7 @@ export class Bot {
         ? replacement
         : undefined
     this.savings = rescue ? this.savings + this.cadence : 0
+    let satelliteSale: number | undefined
     if (rescue) {
       const lane = products[rescue]!.group as Lane
       const remaining =
@@ -574,7 +606,12 @@ export class Bot {
         const cash = h.credits + refund + (job(lane)?.type === rescue ? job(lane)!.paid : 0)
         const sale = emergencySale(field, extractor, !miners.length, cash)
         if (sale) {
-          field.issue(sale.asset, 'order:sell')
+          // The refund comes later, but a satellite loses sight as soon
+          // as the sale starts. Use the current contacts before selling it.
+          if (this.campaign && !sale.replan && h.satellite && role(sale.asset.type, 'satellite')) {
+            satelliteSale = sale.asset.id
+            field.assigned.add(satelliteSale)
+          } else field.issue(sale.asset, 'order:sell')
           this.savings = 0
           if (sale.replan) return
         }
@@ -721,6 +758,7 @@ export class Bot {
         bridgeGroup !== undefined ? engineer : undefined,
         bridgeGroup !== undefined && !engineer,
       )
+      if (satelliteSale !== undefined) send('order:sell', { entity: satelliteSale })
       return
     }
     const military = my.filter(

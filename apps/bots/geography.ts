@@ -82,3 +82,51 @@ export function isolated(f: Front, at: Point) {
     !f.enemies.some((r) => (f.armed(r) || building(f.products[r.type]!)) && distance(at, r) < 14 ** 2)
   )
 }
+
+// Only currently visible contacts can justify diverting money or units.
+// An allied yard can anchor a turret even if no land column can reach it.
+export function alliedFront(f: Front, local = false) {
+  if (
+    !f.teammates.length ||
+    f.threats.length ||
+    f.h.low ||
+    f.h.credits < (f.mines.length >= 3 || f.h.fundsPerPeriod > 0 ? 1100 : 1800)
+  )
+    return
+  const posts = f.teammates.filter(
+    (r) =>
+      f.profile[r.type]!.yard &&
+      f.ready(r) &&
+      (!local || (distance(r, f.home) <= 58 ** 2 && f.connected('track', f.home, r))),
+  )
+  let best
+  for (const yard of posts) {
+    const nearby = f.teammates.filter(
+      (r) => r.owner === yard.owner && f.profile[r.type]!.asset && distance(r, yard) <= 12 ** 2,
+    )
+    const attackers = f.armedEnemies
+      .filter(
+        (r) =>
+          f.profile[r.type]!.combatant &&
+          f.units[r.type]!.movement !== 'air' &&
+          !f.products[r.type]!.marine &&
+          (distance(yard, r) <= 17 ** 2 || nearby.some((asset) => distance(asset, r) <= 8 ** 2)),
+      )
+      .sort((a, b) => distance(a, yard) - distance(b, yard))
+    const lead = attackers[0]
+    if (
+      !lead ||
+      (attackers.length < 2 &&
+        !f.tag(lead.type, 'artillery') &&
+        !nearby.some((asset) => distance(asset, lead) <= (asset.hp < asset.maxHp ? 12 : 7) ** 2))
+    )
+      continue
+    if (
+      !best ||
+      attackers.length > best.attackers.length ||
+      (attackers.length === best.attackers.length && distance(yard, f.home) < distance(best.yard, f.home))
+    )
+      best = { yard, attackers }
+  }
+  return best
+}

@@ -126,6 +126,7 @@ export class Vanguard {
       const managed = this.focus(
         my.filter((r) => !assigned.has(r.id)),
         enemies,
+        h.bridgeDamage,
       )
       for (const order of this.proposals)
         if (!managed.has(Number(order.payload.entity))) this.submit(order)
@@ -273,7 +274,7 @@ export class Vanguard {
   protected submit(order: PlayerIntent) {
     this.seat.input.submit(order)
   }
-  protected focus(my: Row[], enemies: Row[]) {
+  protected focus(my: Row[], enemies: Row[], bridgeDamage?: Readonly<Record<number, number>>) {
     const { units, products, guns, weapons } = this.b
     const managed = new Set<number>()
     const reserved = new Map<number, number>()
@@ -312,7 +313,7 @@ export class Vanguard {
       )
       for (const item of near(r, reach)) {
         const { target, t, v, air } = item
-        if (!validMatchup(this.b, r, target)) continue
+        if (!validMatchup(this.b, r, target, bridgeDamage)) continue
         if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !target.combat?.surfaced)
           continue
         const dx = Math.max(0, target.x - r.x, r.x - item.right)

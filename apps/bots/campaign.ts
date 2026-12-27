@@ -26,6 +26,7 @@ import {
   objectives,
   search,
   harass,
+  type MineRaid,
   protectMines,
   reinforce,
   supportingAttack,
@@ -33,21 +34,28 @@ import {
 } from './objectives.js'
 import { RaidPlanner } from './raid.js'
 import { abilities } from './abilities.js'
+import { StrikeGroup } from './strike-group.js'
+import { Robots } from './robots.js'
 import { Recon } from './recon.js'
 import { diversify } from './technology.js'
 import { industry, openingRhinos, produce, research } from './production.js'
-import { site } from './construction.js'
+import { securePosts, site } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
 
 export class Campaign {
   private readonly raid = new RaidPlanner()
+  private readonly strike = new StrikeGroup()
+  private readonly robots = new Robots()
   private readonly expansion = new Expansion()
   private readonly recon = new Recon()
   private readonly yr: boolean
   private airUntil = 0
+  private airStrength = 0
   private checkCoast = 0
   private nextWave = 0
+  private nextHarass = 0
+  private mineRaid: MineRaid | undefined
   private reservePeak = 0
   private lastGain = 0
   private lastLane: { x: number; y: number } | undefined
@@ -69,11 +77,16 @@ export class Campaign {
   save(): Json {
     return {
       raid: this.raid.save(),
+      strike: this.strike.save(),
+      robots: this.robots.save(),
       expansion: this.expansion.save(),
       recon: this.recon.save(),
       airUntil: this.airUntil,
+      airStrength: this.airStrength,
       checkCoast: this.checkCoast,
       nextWave: this.nextWave,
+      nextHarass: this.nextHarass,
+      ...(this.mineRaid && { mineRaid: { ...this.mineRaid, ids: [...this.mineRaid.ids] } }),
       reservePeak: this.reservePeak,
       lastGain: this.lastGain,
       lastLane: this.lastLane ? [this.lastLane.x, this.lastLane.y] : null,
@@ -89,11 +102,26 @@ export class Campaign {
   restore(raw: Json) {
     check(record(raw) && Array.isArray(raw.wave) && raw.recon !== undefined, 'INVALID_CAMPAIGN')
     this.recon.restore(raw.recon)
+    this.strike.restore(raw.strike, this.b)
+    this.robots.restore(raw.robots, this.b)
     if (raw.expansion !== undefined) this.expansion.restore(raw.expansion)
     if (raw.raid !== undefined) this.raid.restore(raw.raid, this.b)
     this.airUntil = integer(raw.airUntil, 'airUntil')
+    this.airStrength = integer(raw.airStrength ?? (this.airUntil ? 1 : 0), 'airStrength', 0, 16)
     this.checkCoast = integer(raw.checkCoast ?? 0, 'checkCoast')
     this.nextWave = integer(raw.nextWave, 'nextWave')
+    this.nextHarass = integer(raw.nextHarass ?? 0, 'nextHarass')
+    this.mineRaid = undefined
+    const ore = raw.mineRaid
+    if (ore != null) {
+      check(record(ore) && Array.isArray(ore.ids) && ore.ids.length === 2, 'INVALID_MINE_RAID')
+      this.mineRaid = {
+        x: integer(ore.x, 'x', 0, this.b.width - 1),
+        y: integer(ore.y, 'y', 0, this.b.tiles.length - 1),
+        until: integer(ore.until, 'until'),
+        ids: ore.ids.map((id) => integer(id, 'raider', 1)),
+      }
+    }
     this.reservePeak = integer(raw.reservePeak ?? 0, 'reservePeak')
     this.lastGain = integer(raw.lastGain ?? 0, 'lastGain')
     const lane = raw.lastLane
@@ -162,27 +190,85 @@ export class Campaign {
       else if (pause) f.resisted.add(id)
     }
     if (bridge) f.assigned.add(bridge.id)
-    if (
-      f.siegeFleet.length ||
-      enemies.some(
-        (r) =>
-          r.combat?.missile ||
-          (units[r.type]!.movement === 'air' && !tag(r.type, 'recon-plane') && f.armed(r)),
+    // Count a local attack together. In a free-for-all the planes on
+    // distant runways need not all be headed for this particular base.
+    let incoming = 0,
+      largest = 0
+    const wings = new Map<number, number>()
+    for (const r of enemies) {
+      if (
+        units[r.type]!.movement !== 'air' ||
+        tag(r.type, 'recon-plane') ||
+        r.combat?.missile ||
+        r.combat?.deployed ||
+        !f.armed(r)
       )
+        continue
+      const weight = tag(r.type, 'bomber') ? 5 : tag(r.type, 'transport') && r.combat?.passengers ? 2 : 1
+      const size = (wings.get(r.owner) ?? 0) + weight
+      wings.set(r.owner, size)
+      largest = Math.max(largest, size)
+      if (distance(f.home, r) < 40 ** 2 || f.attackers.has(r.id)) incoming += weight
+    }
+    const strength = Math.min(
+      16,
+      Math.max(
+        incoming,
+        largest,
+        f.siegeFleet.length * 3,
+        enemies.some((e) => e.combat?.missile) ? 2 : 0,
+      ),
     )
-      this.airUntil = tick + 2400
+    // Keep the peak across a sortie. Seeing one straggler must not
+    // refresh the larger peak indefinitely after the rest are gone.
+    if (strength >= this.airStrength || tick >= this.airUntil) {
+      this.airStrength = strength
+      this.airUntil = strength ? tick + 1800 : 0
+    }
     const targets = objectives(f)
     const holdVehicles =
       this.yr &&
       ((h.faction === 'allies' && tick < 12000 && f.count('tank') < 4) ||
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
     const ferry = !rescue && expedition(f, this.raid.carrier)
-    const request = rescue ? {} : this.raid.step(f, holdVehicles)
+    const request = this.raid.step(f, holdVehicles, rescue)
     const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
     if (!rescue) recallTransports(f)
     if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
     service(f, rescue)
+    const dockReady = (type: string) => {
+      if (tick < this.checkCoast) return false
+      if (site(f, type, true)) return true
+      this.checkCoast = tick + 600
+      return false
+    }
+    const coastalTech =
+      this.yr &&
+      !f.land &&
+      h.faction === 'allies' &&
+      h.credits >= 6500 &&
+      f.has('tech') &&
+      !f.has('robot-control')
     if (!rescue) {
+      // When there is no land front, open the naval lane after the
+      // laboratory, before another economic upgrade or refinery.
+      if (
+        !f.land &&
+        h.faction === 'allies' &&
+        f.has('tech') &&
+        f.has('factory') &&
+        !h.low &&
+        !h.queues.structure.length &&
+        h.credits >= 2500 &&
+        !my.some((r) => products[r.type]!.producers.includes('naval'))
+      ) {
+        const dock = f.choices.find((id) => products[id]!.producers.includes('naval'))
+        if (dock && dockReady(dock))
+          f.plan(h.supply - h.demand + products[dock]!.power < 0 ? f.power : dock)
+      }
+      // The shipyard still has first call on an island. Use the cash
+      // remaining after it opens before naval and air queues absorb it.
+      if (coastalTech) this.robots.step(f, this.wave)
       industry(f)
       diversify(f)
     }
@@ -191,13 +277,13 @@ export class Campaign {
     const tryEntry = this.entryLimiter(f)
     if (!rescue) reactors(f, tryEntry)
     this.recon.step(f, oil, repair, rescue, tryEntry)
-    if (!rescue)
-      produce(f, this.yr, researching, oil, this.airUntil > tick, request, ferry, (type) => {
-        if (tick < this.checkCoast) return false
-        if (site(f, type, true)) return true
-        this.checkCoast = tick + 600
-        return false
-      })
+    this.strike.step(f, this.wave, rescue)
+    if (!rescue) {
+      securePosts(f)
+      reinforce(f, this.wave)
+      if (this.yr && !coastalTech) this.robots.step(f, this.wave)
+    }
+    if (!rescue) produce(f, this.yr, researching, oil, this.airStrength, request, ferry, dockReady)
     for (const type of queue.values()) send('build:queue', { type })
     aidAllies(f)
     protectRefinery(f)
@@ -236,18 +322,21 @@ export class Campaign {
     respond(f, this.chasing)
     if (h.faction === 'allies') garrison(f)
     defend(f)
-    const landing = abilities(f)
+    const landing = abilities(f, this.strike, this.wave, this.waited)
     fleet(f, targets)
     rocketeers(f)
-    protectMines(f)
-    reinforce(f, this.wave)
-    if (
-      (tick < 18000 || f.armor.length >= columnSize(f) + 2 || !f.has('factory')) &&
+    protectMines(f, this.wave)
+    const raid =
+      tick >= this.nextHarass &&
+      f.armor.length >= (multipleRivals(f) ? 7 : 4) &&
       (!this.yr ||
-        h.faction === 'yuri' ||
-        (h.faction === 'soviet' && f.count('tank') >= (tick < 14000 ? 7 : 6)))
-    )
-      harass(f, this.wave)
+        h.faction !== 'soviet' ||
+        (tick >= 14000 ? f.count('tank') >= 5 : f.count('tank') >= 7)) &&
+      (tick < 18000 || f.armor.length >= columnSize(f) + 2 || !f.has('factory'))
+    const attack =
+      tick >= this.nextHarass || this.mineRaid ? harass(f, this.wave, raid, this.mineRaid) : undefined
+    if (attack && !this.mineRaid) this.nextHarass = tick + 2400
+    this.mineRaid = attack
     // Keep both a Chronosphere landing and a shielded attack on the front.
     if (landing) for (const id of landing) this.wave.add(id)
     this.march(f, targets)
@@ -427,6 +516,17 @@ export class Campaign {
       tick < 20000 &&
       !f.has('tech') &&
       (h.faction === 'yuri' || (allies && researching))
+    const ironPush =
+      land &&
+      line.length >= (multiFront ? 6 : 4) &&
+      !groundThreats.length &&
+      !h.low &&
+      my.some(
+        (r) =>
+          products[r.type]!.special === 'shield' &&
+          f.ready(r) &&
+          (r.own?.status?.charge ?? 0) >= products[r.type]!.charge - 450,
+      )
     const attack = muster
       ? (!waitForTech &&
           ready &&
@@ -446,8 +546,8 @@ export class Campaign {
     if (
       tick >= this.nextWave &&
       reserve.length > 0 &&
-      attack &&
-      (!muster || finish || broke || stalled || line.length >= desired - (join ? 3 : 0)) &&
+      (attack || ironPush) &&
+      (ironPush || !muster || finish || broke || stalled || line.length >= desired - (join ? 3 : 0)) &&
       !urgent &&
       (!muster || !groundThreats.length || line.length >= 8)
     ) {

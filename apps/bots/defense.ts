@@ -1,19 +1,41 @@
 import { building, CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
-import { airReach, distance, validMatchup, type Front, type TryEntry } from './front.js'
+import { airReach, distance, overWater, validMatchup, type Front, type TryEntry } from './front.js'
+import { groundFire } from './geography.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 
 // A passenger is absent from the unit list once aboard. Reserve the space
 // for units still walking to the door, including orders from the last tick.
 export function loadCrews(f: Front, tryEntry: TryEntry) {
   const { rows, products, tag, ready, force, assigned, issue, home, objective, threats } = f
-  const hosts = rows.filter(
-    (r) =>
-      (r.own || (!r.owner && tag(r.type, 'garrison'))) &&
-      products[r.type]!.occupants &&
-      ready(r) &&
-      r.hp * 3 > r.maxHp &&
-      !assigned.has(r.id),
+  const sent = force.filter((r) => tag(r.type, 'occupy') && r.own?.status?.mission?.kind === 'enter')
+  const sentTo = new Set(sent.map((r) => r.own!.status!.mission!.target))
+  const posts = f.my.filter((r) => tag(r.type, 'garrison'))
+  const keep = threats.length || f.h.credits < 1000 ? 3 : 1
+  let recruits = Math.max(
+    0,
+    force.filter(
+      (r) =>
+        tag(r.type, 'occupy') && !assigned.has(r.id) && !r.own!.status?.mission && !r.combat?.deployed,
+    ).length - keep,
   )
+  let newPosts = Math.max(0, (f.tick < 9000 ? 1 : 3) - posts.length)
+  const pick = (r: Row) => distance(r, home) + 0.25 * distance(r, objective)
+  const hosts = rows
+    .filter(
+      (r) =>
+        (r.own || (!r.owner && tag(r.type, 'garrison'))) &&
+        products[r.type]!.occupants &&
+        ready(r) &&
+        r.hp * 3 > r.maxHp &&
+        !assigned.has(r.id),
+    )
+    .sort(
+      (a, b) =>
+        Number(tag(a.type, 'garrison')) - Number(tag(b.type, 'garrison')) ||
+        (tag(a.type, 'garrison')
+          ? Number(sentTo.has(b.id)) - Number(sentTo.has(a.id)) || pick(a) - pick(b)
+          : 0),
+    )
   for (const host of hosts) {
     const d = products[host.type]!,
       vehicle = d.group === 'vehicle'
@@ -21,12 +43,25 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
       bunker = tag(host.type, 'tankbunker')
     const ifv = tag(host.type, 'ifv')
     if (!shelter && !tag(host.type, 'open') && !ifv) continue
-    if (
-      shelter &&
-      (distance(home, host) > 14 ** 2 || distance(host, objective) > distance(home, objective))
-    )
-      continue
+    if (shelter && !sentTo.has(host.id)) {
+      if (!recruits || (!host.owner && !newPosts) || groundFire(f)(host)) continue
+      const forward =
+        distance(home, host) <= 30 ** 2 && distance(host, objective) <= distance(home, objective)
+      if (
+        !forward &&
+        !f.mines.some((r) => distance(r, host) <= 10 ** 2) &&
+        !f.my.some((r) => tag(r.type, 'tech-site') && distance(r, host) < 8 ** 2)
+      )
+        continue
+      if (
+        !host.owner &&
+        (posts.some((p) => distance(p, host) < 9 ** 2) ||
+          f.teammates.some((u) => tag(u.type, 'occupy') && distance(u, host) < 6 ** 2))
+      )
+        continue
+    }
     let room = d.occupants - (host.own?.status?.used ?? host.combat?.passengers ?? 0)
+    if (shelter) room = Math.min(room, (threats.length ? 3 : 2) - (host.combat?.passengers ?? 0))
     if (room < 1) continue
     let boarding = false
     for (const r of force) {
@@ -37,7 +72,11 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
         boarding = true
       }
     }
-    if (nearbyCrew()) boarding = true
+    if (shelter && !host.owner && boarding) newPosts--
+    if (nearbyCrew()) {
+      if (shelter && !host.owner && !boarding) newPosts--
+      boarding = true
+    }
     if (vehicle && boarding && !threats.length) {
       assigned.add(host.id)
       if (host.own!.order.kind === 'move') issue(host, 'order:stop')
@@ -57,7 +96,8 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
             r.own!.status?.mission?.kind === 'enter'
           )
             return false
-          if (distance(r, host) > (vehicle ? 10 : shelter ? 7 : 12) ** 2) return false
+          if (distance(r, host) > (vehicle ? 10 : shelter ? 22 : 12) ** 2) return false
+          if (shelter && (r.combat?.deployed || !f.idle(r) || groundFire(f)(host))) return false
           if (bunker) return products[r.type]!.group === 'vehicle' && tag(r.type, 'antiair')
           if (ifv) return r.type === 'snipe'
           if (shelter || !vehicle) return tag(r.type, 'occupy')
@@ -73,8 +113,17 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
       for (const r of troops) {
         const size = products[r.type]!.size
         if (size > d.loadLimit || (!bunker && size > room)) continue
-        if (vehicle && !tryEntry(r)) continue
-        if (!vehicle && !f.connected(f.units[r.type]!.movement, r, host)) continue
+        if (shelter && recruits <= 0) break
+        if (shelter) {
+          if (
+            ![...ring(host, d.width, d.height)].some(
+              (p) => f.connected('foot', r, p) && !f.foundations().has(p.y * f.b.width + p.x),
+            ) ||
+            !tryEntry(r, host.y * f.b.width + host.x)
+          )
+            continue
+          recruits--
+        } else if (vehicle ? !tryEntry(r) : !f.connected(f.units[r.type]!.movement, r, host)) continue
         issue(r, 'order:enter', { target: host.id })
         room -= size
         sent++
@@ -272,7 +321,8 @@ export function intercept(f: Front) {
   if (!bomber && !artillery && !salvo && !agents.length) return
   const threatened = artillery && f.attackers.get(artillery.id)
   for (const r of f.force) {
-    if (assigned.has(r.id) || products[r.type]!.group === 'naval' || !f.near(r)) continue
+    if (assigned.has(r.id) || products[r.type]!.group === 'naval' || tag(r.type, 'bomber') || !f.near(r))
+      continue
     const intruder = agents.find((e) => distance(r, e) <= 13 ** 2 && canFire(f, r, e))
     if (intruder) {
       assigned.add(r.id)
@@ -340,6 +390,14 @@ export function garrison(f: Front) {
   }
   const box = products[yard.type]!
   const approach = f.starts[0] ?? f.objective
+  const intruders = f.threats.filter(
+    (e) =>
+      distance(home, e) <= 9 ** 2 &&
+      products[e.type]!.group === 'infantry' &&
+      f.units[e.type]!.movement !== 'air' &&
+      !e.combat?.landing &&
+      f.armed(e),
+  )
   const stations = [...ring(yard, box.width, box.height, 4)]
     .filter((p) => distance(p, approach) < distance(home, approach) && f.connected('foot', home, p))
     .sort((a, b) => distance(a, approach) - distance(b, approach))
@@ -357,6 +415,28 @@ export function garrison(f: Front) {
       if (sentry) sentry--
       else if (!r.combat?.deployed) continue
     } else continue
+    // Airdrops can land behind a deployed line. Shift riflemen around
+    // the yard only when none of their current firing arcs reach the drop.
+    if (tag(r.type, 'basic') && intruders.length >= 3 && distance(home, r) < 13 ** 2) {
+      const reach = f.b.guns[products[r.type]!.alternate]!.range / CELL
+      const victim = intruders.find((u) => canFire(f, r, u) && f.connected('foot', r, u))
+      if (victim && !f.threats.some((e) => distance(e, r) <= reach ** 2 && canFire(f, r, e))) {
+        const cell = [...ring(victim, 1, 1, Math.max(1, Math.floor(reach) - 1))]
+          .filter(
+            (p) =>
+              distance(p, victim) <= reach ** 2 &&
+              !f.blocked().has(p.y * f.b.width + p.x) &&
+              f.connected('foot', r, p),
+          )
+          .sort((a, b) => distance(a, r) - distance(b, r))[0]
+        if (cell) {
+          f.blocked().add(cell.y * f.b.width + cell.x)
+          if (r.combat?.deployed) f.issue(r, 'order:deploy', { deployed: false })
+          else f.move(r, cell)
+          continue
+        }
+      }
+    }
     if (!r.combat?.deployed) {
       // A guard already on the line owns its cell. Filtering occupied
       // stations before this test would send it to a new post every turn.
@@ -524,22 +604,14 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     victim.combat?.shield ||
     victim.combat?.phasing ||
     victim.combat?.lifted ||
-    !validMatchup(b, r, victim) ||
+    !validMatchup(b, r, victim, f.h.bridgeDamage) ||
     target.tags.has('invulnerable')
   )
     return false
   if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !victim.combat?.surfaced)
     return false
   const air = !!victim.combat?.landing || (v.movement === 'air' && !victim.combat?.parked)
-  // A transport is still listed under the navy after it beaches. Match
-  // the actual tile for amphibious targets before issuing a torpedo order.
-  const tile = victim.under
-    ? b.underDeck?.[victim.y * b.width + victim.x]?.[0]
-    : b.tiles[victim.y]?.[victim.x]
-  const water =
-    (products[victim.type]!.marine && !v.tags.includes('amphibious')) ||
-    (!!tile && b.terrain[tile]!.marine)
-  if (!air && (water ? d.waterTarget : d.landTarget) === 'never') return false
+  const water = overWater(b, victim, f.h.bridgeDamage)
   if (
     profile.tags.has('ifv') &&
     r.own?.status?.firstPassenger &&
@@ -564,9 +636,10 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     if (!air && d.landTarget === 'secondary' && !water && id !== d.secondary) return false
     if (
       !air &&
-      products[victim.type]!.marine &&
+      water &&
       d.waterTarget === 'hull-secondary' &&
-      (id === d.secondary) !== (!v.tags.includes('organic') && !v.tags.includes('amphibious'))
+      (id === d.secondary) !==
+        (products[victim.type]!.marine && !v.tags.includes('organic') && !v.tags.includes('amphibious'))
     )
       return false
     if (!air && water && d.waterTarget === 'primary' && id === d.secondary) return false

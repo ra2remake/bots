@@ -1,5 +1,8 @@
 import { building, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { passage } from './routes.js'
+import { coverage, multipleRivals } from './column.js'
+import { alliedFront } from './geography.js'
 import { canFire } from './defense.js'
 import { distance, type Front } from './front.js'
 
@@ -175,23 +178,36 @@ export function objectives(f: Front) {
 // Use only visible contacts. Move a small reserve to the partner's line,
 // leaving two vehicles at home. Never recall an offensive wave to do so.
 export function reinforce(f: Front, wave: ReadonlySet<number>) {
-  if (!f.teammates.length || f.threats.length || f.armor.length < 3) return
-  const posts = f.teammates.filter(
-    (r) => (f.profile[r.type]!.yard || f.profile[r.type]!.factory) && distance(r, f.home) <= 58 ** 2,
-  )
-  if (!posts.length) return
-  const attackers = f.armedEnemies.filter(
-    (e) =>
-      f.units[e.type]!.movement !== 'air' &&
-      f.profile[e.type]!.combatant &&
-      !f.products[e.type]!.marine &&
-      posts.some((p) => distance(e, p) <= 12 ** 2),
-  )
-  if (attackers.length < 2) return
+  const ally = alliedFront(f, true)
+  if (!ally) return
   const reserve = f.armor.filter(
-    (r) => !wave.has(r.id) && !r.combat?.deployed && r.hp * 2 >= r.maxHp && f.near(r),
+    (r) =>
+      !wave.has(r.id) &&
+      !r.combat?.deployed &&
+      r.hp * 2 >= r.maxHp &&
+      f.near(r) &&
+      !f.assigned.has(r.id) &&
+      !f.tag(r.type, 'robot') &&
+      r.own!.status?.mission?.kind !== 'service',
   )
-  const target = attackers.sort((a, b) => distance(a, f.home) - distance(b, f.home))[0]!
+  const target = ally.attackers[0]!
+  const committed = f.armor.filter(
+    (r) =>
+      !wave.has(r.id) &&
+      !f.near(r) &&
+      (distance(r, ally.yard) < 15 ** 2 ||
+        (r.own!.status?.mission?.kind === 'advance' &&
+          distance(r.own!.status.mission.target, ally.yard) < 16 ** 2)),
+  )
+  const need = Math.max(0, 3 - committed.length)
+  if (!need) return
+  if (
+    reserve.length < need + 2 &&
+    f.h.credits >= 2500 &&
+    (f.miners.length >= 2 || f.h.credits >= 4500) &&
+    f.has('factory')
+  )
+    f.plan(f.find('vehicle', 'tank') ?? f.find('infantry', 'basic'))
   const squad = reserve
     .filter(
       (r) =>
@@ -200,77 +216,230 @@ export function reinforce(f: Front, wave: ReadonlySet<number>) {
         f.connected(f.units[r.type]!.movement, r, target),
     )
     .sort((a, b) => distance(a, target) - distance(b, target))
-  for (const r of squad.slice(0, Math.max(0, Math.min(reserve.length - 2, 3)))) {
+  for (const r of squad.slice(0, Math.max(0, Math.min(reserve.length - 2, need)))) {
     const m = r.own!.status?.mission
     if (m?.kind === 'advance' && distance(m.target, target) <= 6 ** 2) f.assigned.add(r.id)
     else f.move(r, target, true)
   }
 }
 
-export function protectMines(f: Front) {
+export function protectMines(f: Front, wave: ReadonlySet<number>) {
   const { mines, force, tag, home, armedEnemies, assigned } = f
+  const protectedFields: Point[] = []
+  let guards = 0
   for (const mine of mines) {
     if (distance(mine, home) < 12 ** 2) continue
     const slave = f.profile[mine.type]!.slaveMine
     const attackers = armedEnemies.filter((e) => distance(mine, e) < 12 ** 2)
-    if (!slave && !attackers.length) continue
+    if (!slave) {
+      if (
+        guards >= 2 ||
+        protectedFields.some((p) => distance(mine, p) < 10 ** 2) ||
+        f.threats.some((e) => f.near(e)) ||
+        attackers.some((e) => building(f.products[e.type]!))
+      )
+        continue
+      const reserve = f.armor.filter(
+        (r) => !wave.has(r.id) && !assigned.has(r.id) && !f.tag(r.type, 'robot'),
+      )
+      if (reserve.length < (attackers.length ? 3 : 6)) continue
+      // Guard a live patch on our side of the front, not the empty truck
+      // all the way to a hostile starting position.
+      if (
+        !attackers.length &&
+        (distance(mine, home) < 15 ** 2 ||
+          !f.h.fields.some((p) => distance(p, mine) < 6 ** 2) ||
+          f.starts.some((p) => distance(p, mine) < 18 ** 2))
+      )
+        continue
+      const escorts = reserve
+        .filter(
+          (r) =>
+            !r.combat?.deployed &&
+            r.hp * 2 >= r.maxHp &&
+            (tag(r.type, 'tank') || ['mgtk', 'ytnk', 'ttnk'].includes(r.type)) &&
+            distance(r, mine) < (attackers.length ? 34 : 23) ** 2 &&
+            f.connected(f.units[r.type]!.movement, r, mine),
+        )
+        .sort((a, b) => distance(a, mine) - distance(b, mine))
+      for (const r of escorts.slice(
+        0,
+        Math.min(2 - guards, reserve.length - 2, attackers.length ? 2 : 1),
+      )) {
+        const victim = attackers.find(
+          (e) => canFire(f, r, e) && !tag(e.type, 'worker') && !tag(e.type, 'miner'),
+        )
+        const order = r.own!.order
+        if (victim) {
+          if (order.kind !== 'attack' || order.target !== victim.id)
+            f.issue(r, 'order:attack', { target: victim.id })
+        } else if (distance(mine, r) > 7 ** 2) {
+          const spot = [...ring(mine, 1, 1, 4)]
+            .filter(
+              (p) =>
+                !f.blocked().has(p.y * f.b.width + p.x) && f.connected(f.units[r.type]!.movement, r, p),
+            )
+            .sort((a, b) => distance(a, f.objective) - distance(b, f.objective))[0]
+          if (!spot) continue
+          const m = r.own!.status?.mission
+          if (m?.kind !== 'advance' || distance(m.target, mine) > 7 ** 2) f.move(r, spot, true)
+        }
+        assigned.add(r.id)
+        protectedFields.push(mine)
+        guards++
+      }
+      continue
+    }
     const escort = force
       .filter(
         (r) =>
           !assigned.has(r.id) &&
-          (slave
-            ? tag(r.type, 'basic') || tag(r.type, 'mutant')
-            : tag(r.type, 'tank') && distance(r, mine) < 15 ** 2 && !f.threats.length) &&
+          (tag(r.type, 'basic') || tag(r.type, 'mutant')) &&
           f.connected(f.units[r.type]!.movement, r, mine),
       )
       .sort((a, b) => distance(a, mine) - distance(b, mine))
-    for (const r of escort.slice(0, slave && attackers.length ? 2 : 1)) {
+    for (const r of escort.slice(0, attackers.length ? 2 : 1)) {
       // An isolated defensive escort must not chase a miner into a turret.
-      const victim = attackers.find(
-        (e) =>
-          (slave || (!building(f.products[e.type]!) && distance(r, e) < 10 ** 2)) && canFire(f, r, e),
-      )
+      const victim = attackers.find((e) => canFire(f, r, e))
       const order = r.own!.order
       if (victim) {
         assigned.add(r.id)
         if (order.kind !== 'attack' || order.target !== victim.id)
           f.issue(r, 'order:attack', { target: victim.id })
-      } else if (slave && distance(r, mine) > 6 ** 2) f.move(r, mine, true)
+      } else if (distance(r, mine) > 6 ** 2) f.move(r, mine, true)
       else if (!attackers.length) assigned.add(r.id)
     }
   }
 }
 
-// Split a small force off to hit an uncovered mine or harvester. Do not
-// raid through static defenses or pull units out of a current battle.
-export function harass(f: Front, wave: Set<number>) {
-  const { enemies, tag, armed, armor, force, threats, assigned, style } = f
-  if (threats.length || armor.length < 3 || style === 'classic') return
-  const prey = enemies.find(
+export type MineRaid = Point & { ids: number[]; until: number }
+
+// Dispatch just a pair. Keep the location of the ore, not a reference
+// to a truck that might have warped back under its own towers.
+export function harass(
+  f: Front,
+  wave: ReadonlySet<number>,
+  allow: boolean,
+  raid?: MineRaid,
+): MineRaid | undefined {
+  const { enemies, tag, armor, threats, assigned } = f
+  if (f.style === 'classic' || (!allow && !raid && wave.size < 2)) return
+  const targets = enemies.filter(
     (r) =>
-      (tag(r.type, 'miner') || tag(r.type, 'refinery')) &&
-      !tag(r.type, 'worker') &&
-      !enemies.some((e) => e !== r && armed(e) && !tag(e.type, 'worker') && distance(e, r) < 10 ** 2),
+      !r.combat?.shield &&
+      !r.combat?.phasing &&
+      (f.profile[r.type]!.miner || f.profile[r.type]!.slaveMine),
   )
-  if (!prey) return
-  const squad = force
-    .filter(
-      (r) =>
-        !wave.has(r.id) &&
-        !assigned.has(r.id) &&
-        (tag(r.type, 'tank') || tag(r.type, 'magnet')) &&
-        f.connected(f.units[r.type]!.movement, r, prey),
-    )
-    .sort((a, b) => distance(a, prey) - distance(b, prey))
-  for (const r of squad.slice(0, 2)) {
-    const order = r.own!.order
-    if (order.kind === 'attack') {
-      // The reserve must not recall this raider between two decisions.
-      if (order.target === prey.id) assigned.add(r.id)
-      continue
+  if (!raid && (!targets.length || threats.length || armor.length < 4)) return
+  // Keep detachments within recall distance when several independent
+  // rivals can reach us. A pair should not strand a small spearhead.
+  const contested = multipleRivals(f)
+  // A passing scout or an AA battery cannot protect a harvester.
+  // Stay away from tanks, deployed infantry and overlapping ground fire.
+  const cover = f.armedEnemies.flatMap((e) => {
+    if (f.profile[e.type]!.miner || f.profile[e.type]!.slaveMine || tag(e.type, 'scout')) return []
+    const zone = coverage(f, e)
+    return zone ? [zone] : []
+  })
+  const exposed = (at: Point) => {
+    let danger = 0
+    for (const z of cover) {
+      if (distance(at, z.at) >= Math.max(8, z.range + 1) ** 2) continue
+      danger += z.weight
+      if (danger >= 10) return false
     }
-    if (f.idle(r) && canFire(f, r, prey)) f.issue(r, 'order:attack', { target: prey.id })
+    return true
   }
+  const active = (p: Point) => f.h.fields.some((h) => distance(h, p) <= 6 ** 2)
+  const available = armor.filter(
+    (r) =>
+      !assigned.has(r.id) &&
+      (tag(r.type, 'tank') || tag(r.type, 'magnet') || ['mgtk', 'ytnk', 'ttnk'].includes(r.type)),
+  )
+  const route = passage(f, 'track', 'assault')
+  const attack = (pair: Row[], target: Row) => {
+    for (const r of pair) {
+      const order = r.own!.order
+      if (order.kind !== 'attack' || order.target !== target.id)
+        f.issue(r, 'order:attack', { target: target.id })
+      else assigned.add(r.id)
+    }
+  }
+  if (raid) {
+    const pair = available.filter((r) => raid.ids.includes(r.id))
+    if (!pair.length) return
+    if (
+      pair.length === 2 &&
+      f.tick < raid.until &&
+      !threats.some((e) => f.near(e) && (f.attackers.has(e.id) || distance(e, f.home) < 10 ** 2)) &&
+      pair.every((r) => r.hp * 3 >= r.maxHp && !r.own!.status?.pathBlocked) &&
+      exposed(raid)
+    ) {
+      const victim = targets.find(
+        (t) =>
+          distance(t, raid) < 10 ** 2 &&
+          pair.every((r) => distance(r, t) <= 42 ** 2) &&
+          exposed(t) &&
+          pair.every((r) => canFire(f, r, t) && route(r, t) === t),
+      )
+      if (victim) {
+        attack(pair, victim)
+        return raid
+      }
+      // Wait briefly at a live patch for the next load. Do not follow
+      // an empty vehicle into a base, even with satellite vision.
+      if (active(raid) && pair.every((r) => route(r, raid) === raid)) {
+        for (const r of pair) {
+          if (distance(r, raid) > 6 ** 2) f.move(r, raid)
+          else if (!f.idle(r)) f.issue(r, 'order:stop')
+          else assigned.add(r.id)
+        }
+        return raid
+      }
+    }
+    for (const r of pair) {
+      if (!wave.has(r.id)) f.regroup(r)
+      else if (!f.idle(r)) f.issue(r, 'order:stop')
+    }
+    return
+  }
+  if (available.length < 2) return
+  const choices = targets
+    .filter(exposed)
+    .sort(
+      (a, b) =>
+        Number(f.profile[b.type]!.miner) - Number(f.profile[a.type]!.miner) ||
+        distance(a, f.home) - distance(b, f.home),
+    )
+  // Take a passing opportunity with a nearby pair from an advancing
+  // column. A detachment from home needs a real patch for a longer trip.
+  for (const prey of choices) {
+    const limit = !contested && active(prey) ? 70 : 42
+    const candidates = available
+      .filter(
+        (r) =>
+          (wave.has(r.id)
+            ? !f.near(r) &&
+              (!contested || wave.size >= 6) &&
+              distance(r, prey) <= (contested ? 12 : 18) ** 2 &&
+              r.own!.order.kind !== 'attack' &&
+              !r.combat?.shield
+            : allow && f.idle(r) && distance(r, prey) <= limit ** 2) &&
+          r.hp * 3 >= r.maxHp * 2 &&
+          canFire(f, r, prey) &&
+          f.connected(f.units[r.type]!.movement, r, prey) &&
+          route(r, prey) === prey,
+      )
+      .sort((a, b) => distance(a, prey) - distance(b, prey))
+    // Do not send a lone reserve to catch up with the vanguard.
+    const front = candidates.filter((r) => wave.has(r.id))
+    const pair = (front.length >= 2 ? front : candidates.filter((r) => !wave.has(r.id))).slice(0, 2)
+    if (pair.length < 2) continue
+    if (pair.every((r) => distance(r, prey) <= 42 ** 2)) attack(pair, prey)
+    else for (const r of pair) f.move(r, prey)
+    return { x: prey.x, y: prey.y, ids: pair.map((r) => r.id), until: f.tick + (contested ? 1050 : 1800) }
+  }
+  return undefined
 }
 
 function unknown(f: Front, from: Row, at: Point) {

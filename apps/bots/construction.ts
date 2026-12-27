@@ -1,7 +1,9 @@
 import { island } from './islands.js'
 import {
+  building,
   CELL,
   footprint,
+  neighbors,
   regions,
   ring,
   siteClear,
@@ -10,7 +12,57 @@ import {
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, outlet, type Front } from './front.js'
-import { deposits, groundFire, miningPosts } from './geography.js'
+import { alliedFront, deposits, groundFire, miningPosts } from './geography.js'
+
+// Only trace a land approach when the direct line crosses water or a
+// cliff. A bridge can put the entrance on the opposite side of a base.
+function approachFrom(f: Front, base: Point, enemy: Point) {
+  const { width, tiles, levels, diagonal } = f.b
+  const move = f.connected('track', base, enemy) ? 'track' : 'foot'
+  const zone = f.zones(move).at,
+    area = zone(base)
+  if (!area || zone(enemy) !== area) return enemy
+  const level = (p: Point) => parseInt(levels?.[p.y]?.[p.x] ?? '0', 32)
+  const pass = (a: Point, b: Point) => zone(b) === area && Math.abs(level(a) - level(b)) <= 1
+  const n = Math.max(Math.abs(base.x - enemy.x), Math.abs(base.y - enemy.y))
+  let last = base
+  for (let i = 1; i <= n; i++) {
+    const p = {
+      x: Math.round(base.x + ((enemy.x - base.x) * i) / n),
+      y: Math.round(base.y + ((enemy.y - base.y) * i) / n),
+    }
+    if (!pass(last, p)) break
+    last = p
+  }
+  if (last.x === enemy.x && last.y === enemy.y) return enemy
+  const key = (p: Point) => p.y * width + p.x
+  const point = (k: number) => ({ x: k % width, y: Math.floor(k / width) })
+  const steps = diagonal ? ([...neighbors, [1, 1], [-1, 1], [-1, -1], [1, -1]] as const) : neighbors
+  const prev = new Int32Array(width * tiles.length).fill(-1)
+  const start = key(base),
+    goal = key(enemy)
+  const queue = [start]
+  prev[start] = start
+  for (let i = 0; i < queue.length && prev[goal] === -1; i++) {
+    const k = queue[i]!,
+      p = point(k)
+    for (const [dx, dy] of steps) {
+      const next = { x: p.x + dx, y: p.y + dy },
+        j = key(next)
+      if (prev[j] !== -1 || !pass(p, next)) continue
+      if (dx && dy && !pass(p, { x: next.x, y: p.y }) && !pass(p, { x: p.x, y: next.y })) continue
+      prev[j] = k
+      queue.push(j)
+    }
+  }
+  if (prev[goal] === -1) return enemy
+  let approach = enemy
+  for (let i = goal; i !== start; i = prev[i]!) {
+    const p = point(i)
+    if (distance(p, base) >= 8 ** 2) approach = p
+  }
+  return approach
+}
 
 function defenseAim(f: Front, type: string) {
   const { my, tag, enemies, products, units, home, objective, center } = f
@@ -21,7 +73,10 @@ function defenseAim(f: Front, type: string) {
       )
       .sort((a, b) => distance(home, a) - distance(home, b))[0] ?? objective
   const guards = my.filter((a) => tag(a.type, 'guard') || tag(a.type, 'open'))
-  if (tag(type, 'antiair')) {
+  if (
+    tag(type, 'antiair') &&
+    (type !== 'yaggun' || enemies.some((r) => units[r.type]!.movement === 'air' && f.armed(r)))
+  ) {
     const n = my.filter((r) => tag(r.type, 'antiair') && products[r.type]!.group === 'defense').length
     const dx = incoming.x - home.x,
       dy = incoming.y - home.y
@@ -42,11 +97,16 @@ function defenseAim(f: Front, type: string) {
         !guards.some((g) => distance(g, center(a)) < 5 ** 2),
     )
   const base = mine ? center(mine) : home
-  const length = Math.max(1, Math.sqrt(distance(incoming, base)))
-  const radius = type === 'gtgcan' ? 3 : mine ? 4 : Math.min(7, Math.max(3, length - 7))
+  const route = f.connected('foot', base, incoming)
+    ? incoming
+    : (f.starts.find((p) => f.connected('foot', base, p)) ?? incoming)
+  const entrance = approachFrom(f, base, route)
+  const length = Math.max(1, Math.sqrt(distance(entrance, base)))
+  const radius =
+    type === 'gtgcan' ? 3 : mine ? 4 : entrance !== route ? 6 : Math.min(7, Math.max(3, length - 7))
   return {
-    x: base.x + (radius * (incoming.x - base.x)) / length,
-    y: base.y + (radius * (incoming.y - base.y)) / length,
+    x: base.x + (radius * (entrance.x - base.x)) / length,
+    y: base.y + (radius * (entrance.y - base.y)) / length,
   }
 }
 
@@ -182,7 +242,7 @@ function factoryAccess(f: Front, type: string) {
 function reserveExits(f: Front) {
   const { b, my, products } = f
   const busy = f.blocked().copy()
-  for (const r of my) {
+  for (const r of f.teammates.length ? [...my, ...f.teammates] : my) {
     const box = products[r.type]!
     if (box.unload) {
       const x = r.x + box.unload.x + 1
@@ -200,7 +260,13 @@ function reserveExits(f: Front) {
   return busy
 }
 
-function wallSite(f: Front, type: string, busy: PlacementMask, yardOnly = false) {
+function wallSite(
+  f: Front,
+  type: string,
+  busy: PlacementMask,
+  yardOnly = false,
+  tried?: ReadonlySet<string>,
+) {
   const { b, products, my, tag, provides } = f
   const d = products[type]!
   const key = (p: Point) => p.y * b.width + p.x
@@ -222,6 +288,7 @@ function wallSite(f: Front, type: string, busy: PlacementMask, yardOnly = false)
     for (const p of ring(r, box.width, box.height)) {
       if (p.x < 0 || p.x >= b.width || p.y < 0 || p.y >= b.tiles.length) continue
       perimeter.add(key(p))
+      if (tried?.has(type + ':' + key(p))) continue
       if (!canPlace(b, my, f.info.player, type, p, busy)) continue
       const corner = (p.x < r.x || p.x >= r.x + box.width) && (p.y < r.y || p.y >= r.y + box.height)
       points.push({ at: p, priority: priority * 10 + (corner ? 5 : 0) })
@@ -250,6 +317,96 @@ function wallSite(f: Front, type: string, busy: PlacementMask, yardOnly = false)
 
 const sentry = (id: string) => id === 'gapill' || id === 'nalasr' || id === 'yaggun'
 
+// Test the same placement rules without our movable screen. Keep
+// miners, factory ramps, allies, active missions and static obstacles.
+function cleared(f: Front) {
+  const movers = f.my.filter(
+    (r) =>
+      f.ready(r) &&
+      !f.assigned.has(r.id) &&
+      !building(f.products[r.type]!) &&
+      (f.units[r.type]!.movement !== 'air' ||
+        (r.combat?.parked && (f.tag(r.type, 'transport') || f.tag(r.type, 'deploy-to-land')))) &&
+      !r.combat?.passengers &&
+      !r.own?.controllers &&
+      !f.tag(r.type, 'miner') &&
+      !f.tag(r.type, 'mcv') &&
+      !f.tag(r.type, 'spy') &&
+      (!r.combat?.deployed ||
+        f.tag(r.type, 'basic') ||
+        f.tag(r.type, 'sentry') ||
+        f.tag(r.type, 'deploy-to-land')) &&
+      !r.own!.status?.mission &&
+      (f.idle(r) || r.own!.order.kind === 'move'),
+  )
+  if (!movers.length) return
+  const ids = new Set(movers.map((r) => r.id))
+  const mask = f.layout(f.rows.filter((r) => !ids.has(r.id)))
+  return { movers, vacant: { ...f, blocked: () => mask } }
+}
+
+export function makeRoom(f: Front, type: string, tried: ReadonlySet<string>) {
+  const clear = cleared(f)
+  if (!clear) return false
+  const { movers, vacant } = clear
+  const at = site(vacant, type, true, tried)
+  if (!at) return false
+  const d = f.products[type]!
+  const wall = f.tag(type, 'wall')
+  const cells = [...footprint(at, d)]
+  if (wall) {
+    // Clearing just a corner would still leave a hole in the free
+    // segments generated between two paid posts.
+    for (const u of f.my) {
+      const box = f.products[u.type]!
+      if (
+        !building(box) ||
+        !(
+          f.tag(u.type, 'yard') ||
+          f.tag(u.type, 'superweapon') ||
+          box.provides.some((t) => ['tech', 'discount', 'purifier'].includes(t))
+        )
+      )
+        continue
+      const edge = [...ring(u, box.width, box.height)]
+      if (edge.some((p) => !distance(p, at))) cells.push(...edge)
+    }
+  }
+  const blocks = (q: Point) => cells.some((p) => !distance(p, q))
+  const busy = reserveExits(f)
+  const unsafe = groundFire(f)
+  let waiting = false
+  for (const r of movers) {
+    if (!blocks(r) && !(r.combat?.moving && blocks(r.combat.moving))) continue
+    const order = r.own!.order
+    if (order.kind === 'move' && !blocks(order.destination) && !r.own!.status?.pathBlocked) {
+      f.assigned.add(r.id)
+      waiting = true
+      continue
+    }
+    const movement = f.units[r.type]!.movement
+    for (let n = 2; n <= 9; n++) {
+      const spot = [...ring(r, 1, 1, n)]
+        .filter(
+          (p) =>
+            f.connected(movement, r, p) &&
+            (movement !== 'air' || f.connected('track', p, p)) &&
+            !cells.some((q) => distance(p, q) <= 2) &&
+            !busy.has(p.y * f.b.width + p.x) &&
+            !unsafe(p),
+        )
+        .sort((a, b) => distance(a, r) - distance(b, r) || distance(a, f.home) - distance(b, f.home))[0]
+      if (!spot) continue
+      busy.add(spot.y * f.b.width + spot.x)
+      if (r.combat?.deployed) f.issue(r, 'order:deploy', { deployed: false })
+      else f.move(r, spot)
+      waiting = true
+      break
+    }
+  }
+  return waiting
+}
+
 // Cover one isolated group of tech sites or mines with a cheap turret.
 // A slave mine on its own is not a legal construction anchor.
 function outpost(f: Front, type: string, busy: PlacementMask, tried?: ReadonlySet<string>) {
@@ -269,7 +426,10 @@ function outpost(f: Front, type: string, busy: PlacementMask, tried?: ReadonlySe
     )
       return false
     const p = center(r)
-    return distance(p, home) >= 15 ** 2 && !covered.some((q) => distance(q, p) <= 6 ** 2)
+    return (
+      (tag(r.type, 'tech-site') || distance(p, home) >= 15 ** 2) &&
+      !covered.some((q) => distance(q, p) <= 6 ** 2)
+    )
   })
   if (!posts.length) return
   const priority = (r: Row) =>
@@ -297,13 +457,81 @@ function outpost(f: Front, type: string, busy: PlacementMask, tried?: ReadonlySe
         choices.push(at)
       }
     if (!choices.length) continue
+    // A single gun in the gap can cover both entrances of adjacent
+    // derricks. Break ties in favour of the likely approach.
+    const neighbours = posts
+      .filter((u) => u !== r)
+      .map(center)
+      .filter((p) => distance(p, origin) <= 10 ** 2)
+    const protects = (at: Point) => neighbours.filter((p) => distance(p, at) <= 5 ** 2).length
     const access = factoryAccess(f, type)
     const p = choices
-      .sort((a, b) => distance(a, enemy) - distance(b, enemy))
+      .sort((a, b) => protects(b) - protects(a) || distance(a, enemy) - distance(b, enemy))
       .find((at) => access?.(at) !== Infinity)
     if (p) return p
   }
   return undefined
+}
+
+function supportSite(f: Front, type: string, busy: PlacementMask, tried?: ReadonlySet<string>) {
+  if (!f.b.allyBase) return
+  const ally = alliedFront(f)
+  if (!ally) return
+  const { yard, attackers } = ally
+  const rows = [...f.my, ...f.teammates]
+  const screen = rows.filter(
+    (r) =>
+      f.products[r.type]!.group === 'defense' &&
+      f.armed(r) &&
+      f.profile[r.type]!.range > 0 &&
+      distance(r, f.center(yard)) < 8 ** 2,
+  )
+  if (
+    screen.some((r) => r.own) ||
+    screen.filter((r) => attackers.some((e) => distance(e, r) <= (f.profile[r.type]!.range + 5) ** 2))
+      .length >= (attackers.length >= 5 ? 3 : 2)
+  )
+    return
+  const box = f.products[yard.type]!,
+    enemy = attackers[0]!
+  const access = factoryAccess(f, type)
+  for (const n of [2, 3, 1]) {
+    const at = [...ring(yard, box.width, box.height, n)]
+      .filter(
+        (p) =>
+          !tried?.has(type + ':' + (p.y * f.b.width + p.x)) &&
+          canPlace(f.b, rows, f.info.player, type, p, busy) &&
+          access?.(p) !== Infinity,
+      )
+      .sort((a, b) => distance(a, enemy) - distance(b, enemy))[0]
+    if (at) return at
+  }
+  return undefined
+}
+
+export function securePosts(f: Front) {
+  if (
+    f.h.low ||
+    f.threats.length ||
+    f.h.queues.defense.length ||
+    f.queue.has('defense') ||
+    !f.has('factory') ||
+    f.h.credits < 1400
+  )
+    return
+  const relief =
+    f.b.allyBase &&
+    f.teammates.length &&
+    (f.h.credits >= 2400 || (f.mines.length >= 3 && f.h.credits >= 1600))
+  const guard =
+    !(f.tick % 90) &&
+    (!f.land || f.has('tech') || f.h.credits >= 5000 || f.miners.length >= 2 || f.tick >= 10500) &&
+    f.my.some((r) => f.tag(r.type, 'tech-site'))
+  if (!relief && !guard) return
+  const type = f.choices.find(sentry)
+  if (!type || f.h.supply - f.h.demand + f.products[type]!.power < 0) return
+  const busy = reserveExits(f)
+  if ((relief && supportSite(f, type, busy)) || (guard && outpost(f, type, busy))) f.plan(type)
 }
 
 export function fortify(f: Front, earlyYard: boolean) {
@@ -326,8 +554,13 @@ export function fortify(f: Front, earlyYard: boolean) {
   // second enclosure. Still connect the yard's corners as funds permit.
   const yardOnly = earlyYard || (h.credits < 1900 && (f.armor.length < 5 || tick < 15000))
   const reserve = earlyYard ? 500 : yardOnly ? 900 : 550
-  if (wall && h.credits >= f.units[wall]!.cost + reserve && wallSite(f, wall, reserveExits(f), yardOnly))
-    f.plan(wall)
+  if (wall && h.credits >= f.units[wall]!.cost + reserve) {
+    if (wallSite(f, wall, reserveExits(f), yardOnly)) f.plan(wall)
+    else {
+      const clear = cleared(f)
+      if (clear && wallSite(clear.vacant, wall, reserveExits(clear.vacant), yardOnly)) f.plan(wall)
+    }
+  }
 }
 
 export function site(f: Front, type: string, campaign: boolean, tried?: ReadonlySet<string>) {
@@ -335,7 +568,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
   const d = products[type]!,
     busy = campaign ? reserveExits(f) : f.blocked().copy()
   if (!campaign) for (const p of b.minerals) busy.add(p.y * b.width + p.x)
-  if (campaign && tag(type, 'wall')) return wallSite(f, type, busy)
+  if (campaign && tag(type, 'wall')) return wallSite(f, type, busy, false, tried)
   if (
     campaign &&
     sentry(type) &&
@@ -347,7 +580,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           (tag(r.type, 'guard') || tag(r.type, 'open') || tag(r.type, 'tether')),
       ))
   ) {
-    const remote = outpost(f, type, busy, tried)
+    const remote = supportSite(f, type, busy, tried) ?? outpost(f, type, busy, tried)
     if (remote) return remote
   }
   const anchors = my.filter((r) => products[r.type]!.anchor)

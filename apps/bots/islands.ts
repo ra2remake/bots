@@ -1,8 +1,34 @@
-import { ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { passage } from './routes.js'
 
 type Landing = { site: Point; shore: Point; target: Row | undefined }
+
+// The first passenger must step through a real door, not through a
+// blocked corner onto another tile in the same connected component.
+export function exitOpen(
+  f: Front,
+  p: Point,
+  site?: Point,
+  box?: { width: number; height: number },
+  movement = 'foot',
+) {
+  const height = (q: Point) => parseInt(f.b.levels?.[q.y]?.[q.x] ?? '0', 32)
+  const free = (q: Point) =>
+    f.connected(movement, p, q) &&
+    Math.abs(height(p) - height(q)) <= 1 &&
+    !f.blocked().has(q.y * f.b.width + q.x) &&
+    (!site ||
+      !box ||
+      q.x < site.x ||
+      q.x >= site.x + box.width ||
+      q.y < site.y ||
+      q.y >= site.y + box.height)
+  for (const q of ring(p))
+    if (free(q) && (q.x === p.x || q.y === p.y || free({ x: p.x, y: q.y }) || free({ x: q.x, y: p.y })))
+      return true
+  return false
+}
 
 // Allied orders and passenger identities are private. When carriers
 // with one passenger converge, reserve one landing for the nearer one.
@@ -72,7 +98,8 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
     if (score >= cost) continue
     const target = f.rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
     if (
-      target?.owner ||
+      (target?.owner &&
+        (!f.tag(target.type, 'tech-site') || partners(b.teams, f.info.player, target.owner))) ||
       (!target && f.visible(site)) ||
       f.enemies.some((e) => f.armed(e) && distance(site, e) < 10 ** 2) ||
       f.teammates.some((r) => f.tag(r.type, 'engineer') && distance(r, site) < 6 ** 2)
@@ -82,18 +109,19 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
     if (coast.some((p) => connected('foot', home, p))) continue
     // Leave a second dry cell for the passenger. A hovercraft can enter
     // the island, but a unit disembarking in open water would be stranded.
-    const shore = coast
+    const shore = [...coast, ...ring(site, d.width, d.height, 2)]
       .filter(
         (p) =>
+          (coast.includes(p) || coast.some((q) => connected('foot', p, q))) &&
           !f.foundations().has(p.y * b.width + p.x) &&
-          [...ring(p, 1, 1)].some(
-            (q) =>
-              (q.x < site.x || q.x >= site.x + d.width || q.y < site.y || q.y >= site.y + d.height) &&
-              connected('foot', p, q),
-          ) &&
+          (crew || exitOpen(f, p, site, d)) &&
           (crew || air || connected('hover', home, p)),
       )
-      .sort((a, b) => distance(crew ?? home, a) - distance(crew ?? home, b))
+      .sort(
+        (a, b) =>
+          Number(coast.includes(b)) - Number(coast.includes(a)) ||
+          distance(crew ?? home, a) - distance(crew ?? home, b),
+      )
       .find((p) => (crew ? passage(f, 'foot')(crew, p, crew) : route(from, p, boat)))
     if (shore) {
       cost = score
@@ -161,7 +189,8 @@ export function expedition(f: Front, reserved?: number): boolean {
   if (!ready(boat)) return false
   if (boat.combat?.passengers) {
     if (boat.own!.status?.mission?.kind === 'unload') return false
-    if (distance(boat, shore) <= 2 && connected('foot', boat, shore)) f.issue(boat, 'order:unload')
+    if (distance(boat, shore) <= 2 && connected('foot', boat, shore) && exitOpen(f, boat))
+      f.issue(boat, 'order:unload')
     else {
       const via = passage(f, f.units[boat.type]!.movement)(boat, shore, boat)
       if (via) f.move(boat, via)
@@ -190,7 +219,7 @@ function returnHome(f: Front, boat: Row) {
   }
   for (const p of cells) {
     if (!f.connected('foot', p, f.home) || f.blocked().has(p.y * f.b.width + p.x)) continue
-    if (boat.combat?.passengers && !landing(p, p)) continue
+    if (boat.combat?.passengers && (!landing(p, p) || !exitOpen(f, p))) continue
     const via = route(boat, p, boat)
     if (!via) continue
     if (!distance(boat, via) && !f.idle(boat)) f.issue(boat, 'order:stop')
@@ -207,7 +236,8 @@ export function regroup(f: Front, r: Row) {
     distance(r, f.home) > 10 ** 2 ||
     !f.connected('foot', r, f.home) ||
     f.threats.some((e) => distance(r, e) < 13 ** 2) ||
-    !passage(f, 'foot')(r, r)
+    !passage(f, 'foot')(r, r) ||
+    !exitOpen(f, r)
   ) {
     returnHome(f, r)
     return false
