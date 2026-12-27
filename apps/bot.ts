@@ -40,7 +40,10 @@ const terrainByBriefing = new WeakMap<Briefing, TerrainCache>()
 function publicTerrain(b: Briefing) {
   let entry = terrainByBriefing.get(b)
   if (!entry) {
-    entry = { zones: staticRegions(b.tiles, b.terrain, b.levels, b.diagonal), bases: new Map() }
+    entry = {
+      zones: staticRegions(b.tiles, b.terrain, b.levels, b.diagonal, b.underDeck),
+      bases: new Map(),
+    }
     terrainByBriefing.set(b, entry)
   }
   return entry

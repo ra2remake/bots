@@ -29,7 +29,7 @@ export class Marshal {
       cadence,
       'marshal',
     )
-    this.regions = staticRegions(b.tiles, b.terrain, b.levels, b.diagonal)
+    this.regions = staticRegions(b.tiles, b.terrain, b.levels, b.diagonal, b.underDeck)
   }
   save(): Json {
     return [this.staff.save(), this.last, this.airborneUntil, this.marchUntil, this.flakUntil]

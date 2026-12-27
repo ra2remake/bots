@@ -533,7 +533,9 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
   const air = !!victim.combat?.landing || (v.movement === 'air' && !victim.combat?.parked)
   // A transport is still listed under the navy after it beaches. Match
   // the actual tile for amphibious targets before issuing a torpedo order.
-  const tile = b.tiles[victim.y]?.[victim.x]
+  const tile = victim.under
+    ? b.underDeck?.[victim.y * b.width + victim.x]?.[0]
+    : b.tiles[victim.y]?.[victim.x]
   const water =
     (products[victim.type]!.marine && !v.tags.includes('amphibious')) ||
     (!!tile && b.terrain[tile]!.marine)

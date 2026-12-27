@@ -89,7 +89,7 @@ export class Vanguard {
     protected readonly b: Briefing,
     readonly cadence = 15,
   ) {
-    this.routes = staticRegions(b.tiles, b.terrain, b.levels, b.diagonal)
+    this.routes = staticRegions(b.tiles, b.terrain, b.levels, b.diagonal, b.underDeck)
     this.support = new Bot(
       {
         output: seat.output,

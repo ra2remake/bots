@@ -131,8 +131,9 @@ const boarding = (r: Row, id: number) => {
 
 function prepare(f: Front, hold: boolean): Raid | undefined {
   const { h, my, choices, tick } = f
-  const have = (id: string) =>
-    my.some((r) => r.type === id && f.near(r) && !f.assigned.has(r.id) && !r.combat?.passengers)
+  const available = (r: Row, id: string) =>
+    r.type === id && f.near(r) && !f.assigned.has(r.id) && !r.combat?.passengers
+  const have = (id: string) => my.some((r) => available(r, id))
   const usable = (id: string) => have(id) || choices.includes(id)
   const missions: [Role, string][] = []
   const trainedHero = have('tany') || h.queues.infantry.some((j) => j.type === 'tany')
@@ -187,8 +188,11 @@ function prepare(f: Front, hold: boolean): Raid | undefined {
   for (const [role, vehicle] of missions) {
     // A full airlift can be recalled just before a new demolition target
     // opens. Recheck Tanya's route before training a whole replacement crew.
-    // Already available agents are still free to exploit an opening.
-    if (heroTransport && (role === 'spy' || role === 'engineer') && !have(role)) continue
+    // Don't send the last empty IFV on another raid just because the
+    // first engineer has stepped out of the returning helicopter.
+    if (heroTransport && (role === 'spy' || role === 'engineer')) {
+      if (!have(role) || (vehicle === 'fv' && my.filter((u) => available(u, 'fv')).length <= 1)) continue
+    }
     const r = selectTarget(f, role, vehicle)
     if (!r) continue
     return {
@@ -507,6 +511,10 @@ export class RaidPlanner {
     if (a.dropped) {
       if (car?.combat?.passengers) {
         assigned.add(car.id)
+        // Claim each disembarking soldier immediately. Otherwise the
+        // repair planner can send the first engineer back to a distant
+        // IFV while the rest are still leaving the aircraft.
+        assault(f, a, a)
         if (ready(car) && car.own!.status?.mission?.kind !== 'unload') issue(car, 'order:unload')
         return {}
       }
