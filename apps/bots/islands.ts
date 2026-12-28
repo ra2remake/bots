@@ -203,13 +203,23 @@ export function expedition(f: Front, reserved?: number): boolean {
     }
     return false
   }
-  const agent = engineers.find((r) => {
-    const m = r.own!.status?.mission
-    return connected('foot', r, f.home) && (f.idle(r) || (m?.kind === 'enter' && m.target === boat.id))
-  })
+  // A distant crew may be on our landmass but an entire front away.
+  // Check the boarding walk too, before reserving the only local engineer.
+  const docked = connected('foot', boat, f.home) && f.near(boat)
+  const walk = passage(f, 'foot', 'engineer')
+  const boarding = (r: Row) => {
+    const mission = r.own!.status?.mission
+    return mission?.kind === 'enter' && mission.target === boat.id
+  }
+  const candidates = engineers
+    .filter((r) => boarding(r) || (f.near(r) && f.idle(r) && connected('foot', r, f.home)))
+    .sort((a, b) => Number(boarding(b)) - Number(boarding(a)) || distance(a, boat) - distance(b, boat))
+  const agent = candidates.find((r) => (docked ? walk(r, boat, r) === boat : !boarding(r)))
+  for (const r of candidates) if (boarding(r) && r !== agent) f.issue(r, 'order:stop')
   if (agent) assigned.add(agent.id)
-  else if (!f.threats.length && h.credits > 500) f.plan(f.find('infantry', 'engineer'))
-  if (!connected('foot', boat, f.home) || !f.near(boat)) returnHome(f, boat)
+  else if (!candidates.length && !f.threats.length && h.credits > 500)
+    f.plan(f.find('infantry', 'engineer'))
+  if (!docked || (!agent && candidates.length)) returnHome(f, boat)
   else if (agent && f.idle(agent)) f.issue(agent, 'order:enter', { target: boat.id })
   return false
 }

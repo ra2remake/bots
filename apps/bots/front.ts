@@ -489,7 +489,7 @@ export function front(
     for (let n = 1; n <= radius; n++) for (const q of ring(p, 1, 1, n)) if (region(q) === origin) return q
     return undefined
   }
-  const near = (r: Row) => distance(r, home) <= 22 ** 2
+  const near = (r: Point) => distance(r, home) <= 22 ** 2
   const intruder = (r: Row) => {
     const d = profile[r.type]!
     return d.intruder || (d.carrier && !!r.combat?.passengers)

@@ -341,11 +341,11 @@ export class Campaign {
     fortresses(f, tryEntry, rescue)
     if (!rescue && !staffBunker(f)) reactors(f, tryEntry)
     collectCrate(f, this.wave)
-    this.recon.step(f, oil, repair, rescue, tryEntry)
+    const safeExit = this.recon.step(f, oil, repair, rescue, tryEntry)
     // Reserve the local crew before filling a fresh island transport.
     const ferry = !rescue && expedition(f, this.raid.carrier)
     if (!rescue) recallTransports(f)
-    shelterEngineers(f)
+    shelterEngineers(f, safeExit)
     this.strike.step(f, this.wave, rescue)
     if (!rescue) {
       securePosts(f)

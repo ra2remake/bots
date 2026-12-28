@@ -28,6 +28,8 @@ export class Roads {
   private checked = false
   private readonly areas = new Map<string, ReturnType<typeof regions>>()
   private readonly goals = new Map<string, Point | null>()
+  private readonly walks = new Map<string, Point[] | null>()
+  private footMask: PlacementMask | undefined
 
   constructor(
     private readonly b: Briefing,
@@ -137,6 +139,7 @@ export class Roads {
   reserve(key: number) {
     this.foundations().add(key)
     this.lanes?.add(key)
+    this.walks.clear()
     if (this.checked) {
       this.checked = false
       this.goals.clear()
@@ -149,10 +152,44 @@ export class Roads {
   }
 
   walk(from: Point, to: Point) {
-    // Before a crew exists, the estimate starts inside the construction yard.
-    const busy = this.vehicleObstacles()
-    const blocked = busy.has(from.y * this.b.width + from.x) ? undefined : busy
-    return findPath(this.terrain, from, to, 'foot', blocked)
+    // A survey tests the same roads for many crews. Cache only geometry,
+    // never the risk or the selected orders, across identical foundations.
+    // Unlike vehicles, infantry cannot cross a refinery's unloading apron.
+    let blocked = this.foundations()
+    if (blocked !== this.footMask) {
+      if (this.footMask && !this.same(blocked, this.footMask)) this.walks.clear()
+      this.footMask = blocked
+    }
+    const key = [from.x, from.y, +!!from.under, to.x, to.y, +!!to.under].join('/')
+    const known = this.walks.get(key)
+    if (known !== undefined) return known
+    // A planning origin can be inside our yard. Let the survey leave
+    // that foundation without making the rest of the buildings passable.
+    const { width, products } = this.b
+    if (blocked.has(from.y * width + from.x)) {
+      const origin = this.rows.find((r) => {
+        const d = products[r.type]!
+        return (
+          building(d) &&
+          r.x <= from.x &&
+          from.x < r.x + d.width &&
+          r.y <= from.y &&
+          from.y < r.y + d.height
+        )
+      })
+      if (origin) {
+        const d = products[origin.type]!
+        blocked = blocked.copy()
+        for (let y = origin.y; y < origin.y + d.height; y++)
+          for (let x = origin.x; x < origin.x + d.width; x++) blocked.delete(y * width + x)
+      }
+    }
+    // An occupied endpoint is approached from a neighbouring cell.
+    const range = blocked.has(to.y * width + to.x) ? CELL : 0
+    const path = findPath(this.terrain, from, to, 'foot', blocked, range)
+    if (this.walks.size >= 96) this.walks.clear()
+    this.walks.set(key, path)
+    return path
   }
 
   // Keep a through lane from each factory ramp to a nearby crossing.
@@ -183,16 +220,20 @@ export class Roads {
 
   // Only relabel the map when the set of known foundations or missing
   // bridge cells changes. Unit positions, ore and fog are not obstacles.
-  zones(movement: string) {
+  private refresh() {
     if (!this.checked) {
       const fixed = this.vehicleObstacles()
-      if (fixed.size !== this.previous.size || !this.same(fixed)) {
+      if (!this.same(fixed, this.previous)) {
         this.previous = new Set(fixed)
         this.areas.clear()
         this.routes.clear()
       }
       this.checked = true
     }
+  }
+
+  zones(movement: string) {
+    this.refresh()
     let zones = this.areas.get(movement)
     if (!zones) {
       zones = this.terrainZones(movement, this.previous)
@@ -201,8 +242,9 @@ export class Roads {
     return zones
   }
 
-  private same(fixed: PlacementMask) {
-    for (const k of this.previous) if (!fixed.has(k)) return false
+  private same(fixed: PlacementMask, previous: PlacementMask | ReadonlySet<number>) {
+    if (fixed.size !== previous.size) return false
+    for (const k of previous) if (!fixed.has(k)) return false
     return true
   }
 

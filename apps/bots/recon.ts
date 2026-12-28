@@ -8,9 +8,9 @@ import {
 } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { claimable, distance, groundReach, validMatchup, type Front, type TryEntry } from './front.js'
-import { passage } from './routes.js'
-import { clearance, coverage, type Cover } from './column.js'
+import { claimable, distance, validMatchup, type Front, type TryEntry } from './front.js'
+import { crewReach, passage } from './routes.js'
+import { coverage, type Cover } from './column.js'
 import { groundFire } from './geography.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point; flank?: boolean }
@@ -330,22 +330,21 @@ export class Recon {
 
   // One early foot raid against a visible, open neighbour. A failed
   // attempt is not a standing order to feed the same dog more engineers.
-  private rush(f: Front) {
+  private rush(f: Front, route: ReturnType<typeof passage>) {
     const { h, tick, home, tag } = f
     if (
       tick < this.raidAfter ||
       tick > 6500 ||
       !f.has('barracks') ||
-      f.threats.length >= 2 ||
       !f.starts.some((p) => distance(home, p) <= 34 ** 2 && f.connected('foot', home, p))
     )
       return
     const crew = f.my.filter((u) => tag(u.type, 'engineer') && !f.assigned.has(u.id))
     const engineer = crew.find((u) => f.ready(u) && f.idle(u) && f.near(u) && !this.tasks.has(u.id))
-    if (!engineer && (crew.length || h.credits < 2200 || h.queues.infantry.length)) return
+    const pressure = f.threats.length >= 2
+    if (!engineer && (pressure || crew.length || h.credits < 2200 || h.queues.infantry.length)) return
     const rank = (r: Row) =>
       tag(r.type, 'yard') ? 3 : f.products[r.type]!.power > 0 ? 2 : tag(r.type, 'refinery') ? 1 : 0
-    const route = passage(f, 'foot', 'engineer')
     const from = engineer ?? home
     const targets = f.enemies
       .filter(
@@ -362,10 +361,23 @@ export class Recon {
       .sort((a, b) => rank(b) - rank(a) || distance(from, a) - distance(from, b))
     for (const target of targets) {
       const d = f.products[target.type]!
-      const edge = [...ring(target, d.width, d.height)]
-        .sort((a, b) => distance(from, a) - distance(from, b))
-        .find((p) => !f.foundations().has(p.y * f.b.width + p.x) && route(from, p) === p)
-      if (!edge) continue
+      // Only start a run while the base is quiet. Once on the doorstep,
+      // enter before defenders can close in on a stationary engineer.
+      if (!engineer || distance(engineer, nearest(engineer, target, d)) > 2) {
+        if (pressure) continue
+        const edges = [...ring(target, d.width, d.height)]
+          .filter((p) => !f.foundations().has(p.y * f.b.width + p.x) && f.connected('foot', from, p))
+          .sort((a, b) => distance(from, a) - distance(from, b))
+        const edge = edges.find((p) => route(from, p) === p)
+        if (!edge) continue
+        if (edge !== edges[0]) {
+          // An enter order would head for the guarded corner. Walk a
+          // local crew to the safe side before committing to the capture.
+          if (!engineer || !f.near(edge)) continue
+          f.move(engineer, edge)
+          return
+        }
+      }
       if (engineer) {
         f.issue(engineer, 'order:enter', { target: target.id })
         this.raidAfter = tick + 4200
@@ -428,23 +440,8 @@ export class Recon {
     // An unarmed barracks across the street is not a firing position.
     // Within our base keep actual weapon arcs and drop the guessed buffer.
     const localRoute = passage(f, 'foot', 'engineer', avoid)
-    const route = (from: Point, to: Point, unit?: Row) => {
-      const via = distance(home, to) <= 9 ** 2 ? localRoute(from, to, unit) : neutral(from, to, unit)
-      if (!via || !avoid.length) return via
-      // On a cliff a straight bearing can miss a predator that controls
-      // the only ramp. Check the actual leg before training a replacement.
-      const risks = avoid.filter((d) => clearance(from, via, d.at) <= d.radius + 12)
-      if (
-        risks.length &&
-        f.roads
-          .walk(from, via)
-          ?.some((p) =>
-            risks.some(({ at, radius }) => distance(p, at) < Math.min(radius ** 2, distance(from, at))),
-          )
-      )
-        return
-      return via
-    }
+    const route = (from: Point, to: Point, unit?: Row) =>
+      distance(home, to) <= 9 ** 2 ? localRoute(from, to, unit) : neutral(from, to, unit)
     const key = (p: Point) => p.y * b.width + p.x
     const contacts = new Map(rows.filter((r) => products[r.type]!.capturable).map((r) => [key(r), r]))
     const available: Site[] = []
@@ -502,9 +499,9 @@ export class Recon {
       const local = homeOil(site) || (factory && !target?.owner && distance(home, entry) <= 12 ** 2)
       const danger = enemies.some(
         (r) =>
-          f.armed(r) &&
           distance(entry, r) < (local || (factory && tag(r.type, 'scout')) ? 6 : 11) ** 2 &&
-          r !== target,
+          r !== target &&
+          !!crewReach(f, r),
       )
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
       // A new gun may cut the road behind a crew that already passed it.
@@ -555,7 +552,7 @@ export class Recon {
         : 0)
     available.sort((a, b) => priorityOf(a) - priorityOf(b))
     if (!reserve && !oil && !repair && !available.some((s) => nearbyFactory(s) || homeOil(s)))
-      this.rush(f)
+      this.rush(f, localRoute)
     // Reserve one nearby site per allied engineer on approach. Allied
     // orders are private, so use only visible positions and motion.
     const partner = new Map<number, Row>()
@@ -630,8 +627,20 @@ export class Recon {
     for (const r of engineers) {
       if (!ready(r) || f.assigned.has(r.id)) continue
       const mission = r.own!.status?.mission
-      if (mission?.kind === 'enter' && !this.tasks.has(r.id)) continue
+      const order = r.own!.order
       const prior = this.tasks.get(r.id)
+      // Recheck the actual destination of an untracked move or early
+      // rush as guns appear. Leave allied transports and repairs alone.
+      if (
+        !prior &&
+        order.kind === 'move' &&
+        (!mission || (mission.kind === 'enter' && enemies.some((e) => e.id === mission.target))) &&
+        !localRoute.safeExit(r, order.destination, true)
+      ) {
+        issue(r, 'order:stop')
+        continue
+      }
+      if (mission?.kind === 'enter' && !prior) continue
       const site = prior
         ? available.find((p) => p.key === prior.site)
         : available.find((p) => !used.has(p.key) && f.connected('foot', r, p.approach))
@@ -642,9 +651,10 @@ export class Recon {
           f.idle(r) &&
           !near(r) &&
           (avoid.some((d) => distance(d.at, r) <= (d.radius + 5) ** 2) ||
-            f.armedEnemies.some(
-              (e) => groundReach(f, e) && distance(r, e) <= (groundReach(f, e) + 5) ** 2,
-            )) &&
+            f.armedEnemies.some((e) => {
+              const range = crewReach(f, e)
+              return range && distance(r, e) <= (range + 5) ** 2
+            })) &&
           f.connected('foot', r, home)
         ) {
           const closer = (p: Point) => distance(p, home) < distance(r, home)
@@ -687,7 +697,11 @@ export class Recon {
         move(r, via)
         continue
       }
-      if (target && mission?.kind === 'enter' && mission.target === target.id) continue
+      if (target && mission?.kind === 'enter' && mission.target === target.id) {
+        if (order.kind === 'move' && !localRoute.safeExit(r, order.destination, true))
+          move(r, site.approach)
+        continue
+      }
       if (f.idle(r) && !tryEntry(r, site.key)) {
         this.tasks.delete(r.id)
         this.avoid.set(site.key, tick + 2400)
@@ -714,9 +728,10 @@ export class Recon {
       my.some(
         (r) =>
           f.provides(r.type, 'barracks') &&
-          f.threats.some(
-            (e) => groundReach(f, e) && distance(f.center(r), e) <= (groundReach(f, e) + 1) ** 2,
-          ),
+          f.threats.some((e) => {
+            const range = crewReach(f, e)
+            return range && distance(f.center(r), e) <= (range + 1) ** 2
+          }),
       )
     const needCrew =
       !!want &&
@@ -873,12 +888,13 @@ export class Recon {
         explore(dog)
       } else if (i && !near(dog)) move(dog, home)
     }
+    return localRoute.safeExit
   }
 }
 
 // A capture can become unsafe while the engineer is still training.
 // Give other missions (including boarding and bridge repair) first call.
-export function shelterEngineers(f: Front) {
+export function shelterEngineers(f: Front, safeExit: (from: Point, to: Point) => boolean) {
   if (!f.threats.length) return
   const repairing = new Set(
     f.my.flatMap((r) => {
@@ -889,7 +905,10 @@ export function shelterEngineers(f: Front) {
   for (const r of f.my) {
     if (!f.tag(r.type, 'engineer') || f.assigned.has(r.id) || !f.ready(r) || !f.idle(r) || !f.near(r))
       continue
-    const nearby = f.threats.filter((e) => groundReach(f, e) && distance(r, e) <= 18 ** 2)
+    const nearby = f.threats.flatMap((e) => {
+      const range = distance(r, e) <= 18 ** 2 && crewReach(f, e)
+      return range ? [{ at: f.center(e), range }] : []
+    })
     if (!nearby.length) continue
     const reachable = f.shortRoute(r, 10)
     const assets = f.my.filter(
@@ -899,13 +918,20 @@ export function shelterEngineers(f: Front) {
       [...ring(a, f.products[a.type]!.width, f.products[a.type]!.height)].filter(
         (p) => reachable(p) && (!distance(p, r) || !f.blocked().has(p.y * f.b.width + p.x)),
       )
+    // A gun on the far side of our perimeter isn't an incursion, but
+    // may still cover a refuge or the way into a damaged building.
+    // An enter order cannot follow a separate detour waypoint.
+    const safeEntry = (a: Row) => {
+      const p = edges(a).sort((x, y) => distance(r, x) - distance(r, y))[0]
+      return p && safeExit(r, p)
+    }
     const damaged = assets
       .filter(
         (a) =>
           !repairing.has(a.id) &&
           f.products[a.type]!.group === 'structure' &&
           a.hp * 5 <= a.maxHp * 4 &&
-          edges(a).length,
+          safeEntry(a),
       )
       .sort(
         (a, b) =>
@@ -918,7 +944,7 @@ export function shelterEngineers(f: Front) {
       continue
     }
     const clearance = (p: Point) =>
-      Math.min(...nearby.map((e) => Math.sqrt(distance(e, p)) - groundReach(f, e)))
+      Math.min(...nearby.map(({ at, range }) => Math.sqrt(distance(at, p)) - range))
     let best = clearance(r) + 2,
       cover: Point | undefined
     for (const a of assets)
@@ -926,7 +952,7 @@ export function shelterEngineers(f: Front) {
         if (f.roads.bridgeLanes.has(p.y * f.b.width + p.x) || f.driveways().has(p.y * f.b.width + p.x))
           continue
         const score = clearance(p)
-        if (score > best) {
+        if (score > best && safeExit(r, p)) {
           best = score
           cover = p
         }

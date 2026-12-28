@@ -364,6 +364,16 @@ function board(
   waiting.sort(
     (u, v) => Number(boarding(v, id)) - Number(boarding(u, id)) || distance(u, car) - distance(v, car),
   )
+  if (a.role === 'engineer' && waiting.length) {
+    const walk = passage(f, 'foot', 'engineer')
+    waiting = waiting.filter((r) => {
+      if (walk(r, car, r) === car) return true
+      if (boarding(r, id)) issue(r, 'order:stop')
+      return false
+    })
+    // Do not train replacements simply because the pickup is under fire.
+    if (!waiting.length) return
+  }
   for (const r of waiting.slice(0, capacity - count)) {
     assigned.add(r.id)
     if (ready(r) && !boarding(r, id)) issue(r, 'order:enter', { target: id })
