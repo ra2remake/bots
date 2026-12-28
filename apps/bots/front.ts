@@ -631,12 +631,23 @@ export function front(
   const inSight = (k: number) => states.has(k) || (!!blind && !blind.has(k))
   const visible = (at: Point) => inSight(at.y * b.width + at.x)
   const changed = h.breached.length ? new Set([...gaps, ...h.breached]) : gaps
+  const damaged = new Set<number>()
+  for (const k of gaps) damaged.add(b.bridges[k]!.group)
+  const damagedHuts = damaged.size
+    ? b.repairHuts.filter((h) => h.group !== undefined && damaged.has(h.group))
+    : []
   let busy: PlacementMask | undefined
   // The second construction lane must also honour a site reserved by
   // the first, even when testing a layout after moving friendly units.
   const reserved = new Set<number>()
-  const layout = (occupants: readonly Row[]) => {
-    const mask = placementMask(b, occupants, h.fields, changed, h.rubble)
+  const layout = (occupants: readonly Row[], driving = false) => {
+    const mask = placementMask(
+      b,
+      occupants,
+      driving ? [] : h.fields,
+      changed,
+      driving ? undefined : h.rubble,
+    )
     for (const k of reserved) mask.add(k)
     // Grounded transports and deployed gunships occupy a ground tile
     // even though their movement type is air.
@@ -647,7 +658,7 @@ export function front(
         (tag(r.type, 'deploy-to-land') || tag(r.type, 'transport'))
       )
         mask.add(r.y * b.width + r.x)
-    if (!blind || h.blind.length)
+    if (!driving && (!blind || h.blind.length))
       for (const p of b.minerals) {
         const k = p.y * b.width + p.x
         if (!inSight(k)) mask.add(k)
@@ -758,6 +769,8 @@ export function front(
     foundations,
     driveways,
     roads,
+    gaps,
+    damagedHuts,
     style,
     tick,
     info,

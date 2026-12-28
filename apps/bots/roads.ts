@@ -148,6 +148,13 @@ export class Roads {
     return findPath(this.terrain, r, to, this.b.units[r.type]!.movement, blocked, range * CELL)
   }
 
+  walk(from: Point, to: Point) {
+    // Before a crew exists, the estimate starts inside the construction yard.
+    const busy = this.vehicleObstacles()
+    const blocked = busy.has(from.y * this.b.width + from.x) ? undefined : busy
+    return findPath(this.terrain, from, to, 'foot', blocked)
+  }
+
   // Keep a through lane from each factory ramp to a nearby crossing.
   // Cache only while the actual foundations and broken spans agree.
   driveway(from: Point) {

@@ -185,7 +185,27 @@ export function airDefenses(f: Front) {
   }
   const covers = (p: Point, gun: (typeof batteries)[number]) =>
     distance(p, gun.at) <= (gun.range + 1) ** 2
+  // Estimate flight time under fire. Clip the chord of each gun's range
+  // to this leg. Overlapping batteries each get their own firing time.
+  const flightCost = (a: Point, b: Point) => {
+    const length = Math.sqrt(distance(a, b))
+    if (!length) return 0
+    const dx = (b.x - a.x) / length,
+      dy = (b.y - a.y) / length
+    let cost = length
+    for (const { at, range } of batteries) {
+      const x = at.x - a.x,
+        y = at.y - a.y
+      const inside = (range + 1) ** 2 - (x * dy - y * dx) ** 2
+      if (inside <= 0) continue
+      const half = Math.sqrt(inside),
+        middle = x * dx + y * dy
+      cost += 2 * Math.max(0, Math.min(length, middle + half) - Math.max(0, middle - half))
+    }
+    return cost
+  }
   return {
+    flightCost,
     flak: batteries.map((g) => g.r),
     covered: (p: Point) => batteries.some((g) => covers(p, g)),
     exposure: (p: Point) => batteries.reduce((n, g) => n + Number(covers(p, g)), 0),
@@ -232,6 +252,34 @@ export function counterBattery(f: Front) {
 type Screen = ReturnType<typeof airDefenses>
 type Course = ReturnType<typeof passage>
 
+// A building behind the front can sit outside every firing arc even
+// though the straight run to it would cross several batteries.
+function bomberFlank(f: Front, r: Row, at: Point, screen: Screen) {
+  const gap = Math.sqrt(distance(r, at))
+  if (gap <= 9 || screen.flak.length < 2) return
+  let best = screen.flightCost(r, at) - 8
+  if (best <= gap) return
+  let bend: Point | undefined
+  const consider = (p: Point, bonus: number) => {
+    if (distance(p, r) < 3 ** 2 || distance(p, at) >= (gap + 2) ** 2 || !f.connected('air', r, p)) return
+    const cost = screen.flightCost(r, p) + screen.flightCost(p, at) - bonus
+    if (cost >= best) return
+    best = cost
+    bend = p
+  }
+  const order = r.own!.order
+  if (order.kind === 'move') consider(order.destination, 6)
+  const dx = (at.x - r.x) / gap,
+    dy = (at.y - r.y) / gap
+  for (const step of [gap / 2, gap])
+    for (const side of [-12, 12, -20, 20])
+      consider(
+        { x: Math.round(r.x + step * dx - side * dy), y: Math.round(r.y + step * dy + side * dx) },
+        0,
+      )
+  return bend
+}
+
 // Slow, short-ranged bombers lose an entire bombing run if a mobile
 // gun can turn them around every decision. Prefer a clear flank, keep
 // the final approach and attack the rim if everything is screened.
@@ -259,6 +307,8 @@ function bomb(f: Front, r: Row, sites: Row[], screen: Screen, route: Course) {
   }
   const edge = ranked[0]
   if (edge) {
+    const flank = bomberFlank(f, r, edge.at, screen)
+    if (flank) return f.move(r, flank)
     // A lone launcher can fire at us long before we can fire back.
     // Fly a safe leg to the edge of its arc, then commit to the run.
     const gap = Math.sqrt(distance(r, edge.at))

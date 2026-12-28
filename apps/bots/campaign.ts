@@ -17,7 +17,7 @@ import {
   respond,
   rocketeers,
 } from './defense.js'
-import { rallyInfantry, heroes, reactors } from './missions.js'
+import { rallyInfantry, heroes, navalCommando, reactors } from './missions.js'
 import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
 import { watchAir, coverApproach, type AirPost } from './perimeter.js'
@@ -40,7 +40,7 @@ import { RaidPlanner } from './raid.js'
 import { abilities } from './abilities.js'
 import { StrikeGroup } from './strike-group.js'
 import { Robots } from './robots.js'
-import { Recon } from './recon.js'
+import { Recon, collectCrate, shelterEngineers } from './recon.js'
 import { diversify, homeFactory } from './technology.js'
 import { industry, openingRhinos, produce, research } from './production.js'
 import { securePosts, site, hasPlot } from './construction.js'
@@ -271,8 +271,8 @@ export class Campaign {
       this.yr &&
       ((h.faction === 'allies' && tick < 12000 && f.count('tank') < 4) ||
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
-    const ferry = !rescue && expedition(f, this.raid.carrier)
     const request = this.raid.step(f, holdVehicles, rescue)
+    navalCommando(f, rescue)
     if (!rescue && !h.queues.structure.length) {
       // Preflight the first native factory and recheck failed projects
       // before spending more time on them. Other production stays open.
@@ -296,7 +296,6 @@ export class Campaign {
     }
     if (!rescue) homeFactory(f)
     const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
-    if (!rescue) recallTransports(f)
     if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
     service(f, rescue)
     const dockReady = (type: string) => {
@@ -341,7 +340,12 @@ export class Campaign {
     coverApproach(f)
     fortresses(f, tryEntry, rescue)
     if (!rescue && !staffBunker(f)) reactors(f, tryEntry)
+    collectCrate(f, this.wave)
     this.recon.step(f, oil, repair, rescue, tryEntry)
+    // Reserve the local crew before filling a fresh island transport.
+    const ferry = !rescue && expedition(f, this.raid.carrier)
+    if (!rescue) recallTransports(f)
+    shelterEngineers(f)
     this.strike.step(f, this.wave, rescue)
     if (!rescue) {
       securePosts(f)

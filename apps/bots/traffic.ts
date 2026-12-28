@@ -2,6 +2,7 @@ import { footprint, nearest, ring, type Point, type Row } from '@ra2remake/engin
 import { distance, groundReach, localReach, type Front } from './front.js'
 import { groundFire } from './geography.js'
 import { columnGoal } from './column.js'
+import { repairLane } from './bridges.js'
 
 // An old layout, a capture or a teammate's construction can already
 // have cut off a whole wave. Only sell a redundant, secondary production
@@ -82,7 +83,7 @@ export function reopenRoad(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
 // in a one-cell lane, however, may never move without an explicit order.
 // Move only our own idle screen, before it is assigned another guard post.
 export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
-  if (f.tick % 45 || (!wave.size && !f.teammates.length)) return
+  if (f.tick % 45 || (!wave.size && !f.teammates.length && !f.gaps.size)) return
   const waiting = f.armor.filter(
     (r) =>
       wave.has(r.id) &&
@@ -103,22 +104,40 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
       distance(r, f.home) <= 24 ** 2,
   )
   if (allies.length >= 3) waiting.push(...allies)
-  if (!waiting.length) return
+  // Our own garrison can seal a teammate's only footpath to a hut.
+  // Use the known gap and observed crew position, never allied orders.
+  const repair = f.gaps.size ? repairLane(f) : new Set<number>()
+  if (!waiting.length && !repair.size) return
   const key = (p: Point) => p.y * f.b.width + p.x
-  const unsafe = groundFire(f)
+  const unsafe = groundFire(f, undefined, true)
   const busy = f.blocked()
   const screen = f.my.filter((r) => {
+    const d = f.profile[r.type]!
+    const order = r.own!.order,
+      mission = r.own!.status?.mission
+    // A loaded miner can be waiting indefinitely for a dock on the
+    // other side of a traffic jam. Leave moving and unloading trucks alone.
+    const waitingForDock =
+      d.miner &&
+      !d.worker &&
+      !r.combat?.working &&
+      order.kind === 'idle' &&
+      mission?.kind === 'gather' &&
+      mission.returning &&
+      !f.refineries.some((a) => distance(r, nearest(r, a, f.products[a.type]!)) <= 2)
     if (
       !f.ready(r) ||
-      !f.idle(r) ||
-      wave.has(r.id) ||
+      (!waitingForDock && !f.idle(r)) ||
+      // A stranded attack wave can occupy every cell between the
+      // barracks and the hut. Active orders still keep their priority.
+      (wave.has(r.id) && !repair.has(key(r))) ||
       f.assigned.has(r.id) ||
       r.combat?.passengers ||
       r.own!.controllers ||
       r.combat?.moving
     )
       return false
-    const d = f.profile[r.type]!
+    if (waitingForDock) return true
     if (f.units[r.type]!.movement === 'air') return r.combat?.parked && f.tag(r.type, 'transport')
     if (d.mcv || d.miner || d.worker) return false
     if (f.products[r.type]!.group === 'infantry')
@@ -140,9 +159,9 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
   waiting.sort((a, b) => distance(a, f.objective) - distance(b, f.objective))
   // Reserve the near part of several routes together. Shifting a
   // rifleman straight into the neighbouring column would block it.
-  const lane = new Set<number>()
-  const blockers = new Set<number>()
-  for (const k of f.driveways()) blockers.add(k)
+  const lane = new Set(repair)
+  const blockers = new Set(repair)
+  if (waiting.length) for (const k of f.driveways()) blockers.add(k)
   for (let i = 0; i < Math.min(5, waiting.length); i++) {
     const lead = waiting[((f.tick / 45) * 5 + i) % waiting.length]!
     const at = columnGoal(f, lead, f.objective, sites)
@@ -172,11 +191,19 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
     if (r.combat?.moving) squads.set(key(r.combat.moving), 3)
   }
   let moved = 0
+  // Units can cross ore and rubble. They should still park on a free
+  // square away from the mine, the through lane and incoming traffic.
+  let traffic: ReturnType<Front['layout']> | undefined
   for (const r of screen) {
-    if (!blockers.has(key(r)) || unsafe(r) || f.threats.some((e) => distance(e, r) < 10 ** 2)) continue
+    if (!blockers.has(key(r)) || f.threats.some((e) => distance(e, r) < 10 ** 2)) continue
+    if (unsafe(r)) continue
     const movement = f.units[r.type]!.movement
     const foot = f.products[r.type]!.group === 'infantry'
-    const occupied = (k: number) => busy.has(k) && (!foot || (squads.get(k) ?? 3) >= 3)
+    // The first safe turnout may be beyond a narrow, intact bridge
+    // leading to the broken one. Never park on the deck or a driveway.
+    const radius = repair.has(key(r)) ? 16 : 8
+    const occupied = (k: number) =>
+      (traffic ??= f.layout(f.rows, true)).has(k) && (!foot || (squads.get(k) ?? 3) >= 3)
     const local =
       movement === 'air'
         ? (p: Point) => f.connected('track', p, p)
@@ -184,17 +211,19 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
             f.b,
             r,
             movement,
-            8,
-            (x, y) => (x !== r.x || y !== r.y) && occupied(y * f.b.width + x),
+            radius,
+            (x, y) =>
+              (x !== r.x || y !== r.y) &&
+              (occupied(y * f.b.width + x) || (radius > 8 && unsafe({ x, y }))),
           )
     let dest: Point | undefined
-    for (let n = 1; !dest && n <= 8; n++)
+    for (let n = 1; !dest && n <= radius; n++)
       for (const p of ring(r, 1, 1, n)) {
         if (
           lane.has(key(p)) ||
           f.roads.bridgeLanes.has(key(p)) ||
           f.driveways().has(key(p)) ||
-          occupied(key(p)) ||
+          (busy.has(key(p)) && (!foot || (squads.get(key(p)) ?? 3) >= 3)) ||
           !local(p) ||
           unsafe(p) ||
           f.beyondLine(p)
@@ -204,6 +233,7 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
         break
       }
     if (!dest) continue
+    traffic?.add(key(dest))
     busy.add(key(dest))
     squads.delete(key(dest))
     f.move(r, dest)

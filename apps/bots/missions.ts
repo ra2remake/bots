@@ -1,6 +1,15 @@
-import { building, CELL, nearest, ring, type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import {
+  building,
+  CELL,
+  nearest,
+  ring,
+  type Point,
+  type Row,
+} from '@ra2remake/engine/modules/tactics/api.js'
 import { canFire } from './defense.js'
-import { type Front, distance, type TryEntry } from './front.js'
+import { type Front, distance, groundReach, type TryEntry } from './front.js'
+import { exitOpen } from './islands.js'
+import { passage } from './routes.js'
 
 export function strategicValue(f: Front, r: Row) {
   return f.profile[r.type]!.value
@@ -123,6 +132,158 @@ export function reactors(f: Front, tryEntry: TryEntry) {
   }
 }
 
+// A cliff may have no beach at all. Rendezvous on the commando's side,
+// then land on a bank in the ship's actual amphibious movement region.
+// Orders and passenger identity survive a save and the new id on unload.
+export function navalCommando(f: Front, rescue: boolean) {
+  const { my, products, units, tag, ready, assigned } = f
+  const airlift = (id: string) =>
+    tag(id, 'airlift') && tag(id, 'transport') && products[id]!.occupants > 0
+  const aboard = my.find(
+    (r) => r.own?.status?.firstPassenger === 'tany' && airlift(r.type) && !assigned.has(r.id),
+  )
+  const hero = my.find((r) => r.type === 'tany' && ready(r) && !assigned.has(r.id))
+  if (!hero && !aboard) return
+  const mission = hero?.own?.status?.mission
+  const boarding = mission?.kind === 'enter' ? mission.target : undefined
+  // Leave a different boarding order (for instance an IFV raid) alone.
+  if (!aboard && boarding !== undefined && !my.some((r) => r.id === boarding && airlift(r.type))) return
+  const from = aboard ?? hero!
+  const movement = units.tany!.movement
+  if (movement !== 'amphibious') return
+  const ships = f.enemies
+    .filter(
+      (r) =>
+        products[r.type]!.group === 'naval' &&
+        products[r.type]!.marine &&
+        !tag(r.type, 'organic') &&
+        !tag(r.type, 'amphibious') &&
+        (!tag(r.type, 'submerged') || r.combat?.surfaced) &&
+        !r.combat?.shield &&
+        !r.combat?.phasing &&
+        distance(r, from) <= 48 ** 2 &&
+        (!hero || canFire(f, hero, r)),
+    )
+    .sort(
+      (a, b) =>
+        Number(tag(b.type, 'artillery')) - Number(tag(a.type, 'artillery')) ||
+        distance(from, a) - distance(from, b),
+    )
+  if (!ships.length) return
+  const area = f.roads.zones(movement).at
+  if (hero && !aboard) {
+    const ship = ships.find((r) => area(hero) && area(hero) === area(r))
+    if (ship && boarding === undefined) {
+      engage(f, hero, ship)
+      return
+    }
+    if (!f.idle(hero) && hero.own?.status?.mission?.kind !== 'enter') return
+    if (f.armedEnemies.some((r) => distance(hero, r) <= 6 ** 2 && canFire(f, hero, r))) return
+  }
+  const target = ships.find((r) => tag(r.type, 'artillery') && area(r))
+  if (!target) return
+  const transport =
+    aboard ??
+    my.find(
+      (r) =>
+        airlift(r.type) &&
+        !assigned.has(r.id) &&
+        !r.combat?.passengers &&
+        (boarding === undefined || r.id === boarding) &&
+        !my.some(
+          (u) =>
+            u !== hero &&
+            u.own?.status?.mission?.kind === 'enter' &&
+            u.own.status.mission.target === r.id,
+        ),
+    )
+  const type = !transport && f.choices.find(airlift)
+  if (
+    !transport &&
+    (boarding !== undefined ||
+      rescue ||
+      !type ||
+      f.h.queues.vehicle.length ||
+      !f.has('factory') ||
+      !f.miners.length ||
+      f.h.credits < Math.max(units[type]!.cost * 0.7, units[type]!.cost - 2 * f.h.fundsPerPeriod))
+  )
+    return
+  const fly = passage(f, 'air', 'assault')
+  const pad = (at: Point) =>
+    f.connected('track', at, at) &&
+    f.connected('air', at, at) &&
+    (!f.blocked().has(at.y * f.b.width + at.x) || (transport && !distance(transport, at)))
+  const landing = (p: Point) =>
+    pad(p) &&
+    area(p) === area(target) &&
+    exitOpen(f, p, undefined, undefined, movement) &&
+    !f.armedEnemies.some(
+      (e) =>
+        !tag(e.type, 'artillery') && groundReach(f, e) && distance(e, p) < (groundReach(f, e) + 1) ** 2,
+    )
+  const order = transport?.own?.order
+  let beach =
+    aboard &&
+    order?.kind === 'move' &&
+    distance(order.destination, target) < 20 ** 2 &&
+    landing(order.destination)
+      ? order.destination
+      : undefined
+  if (!beach) {
+    for (let radius = 2; radius <= 14 && !beach; radius++)
+      beach = [...ring(target, 1, 1, radius)]
+        .filter(landing)
+        .sort((a, b) => distance(from, a) - distance(from, b))
+        .find((p) => fly(from, p, aboard))
+  }
+  if (!beach) return
+  if (!transport) {
+    if (type) f.plan(type)
+    return
+  }
+  if (!ready(transport)) return
+  if (aboard) {
+    if (aboard.own?.status?.mission?.kind === 'unload') {
+      assigned.add(aboard.id)
+      return
+    }
+    if (
+      distance(aboard, beach) <= 2 &&
+      landing(aboard) &&
+      (order?.kind !== 'move' || distance(order.destination, beach) <= 2)
+    )
+      f.issue(aboard, 'order:unload')
+    else {
+      const via = fly(aboard, beach, aboard)
+      if (via) f.move(aboard, via)
+    }
+    return
+  }
+  const agent = hero!
+  if (
+    distance(transport, agent) <= 3 ** 2 &&
+    area(transport) &&
+    area(transport) === area(agent) &&
+    pad(transport)
+  ) {
+    assigned.add(transport.id)
+    assigned.add(agent.id)
+    if (order?.kind === 'move') f.issue(transport, 'order:stop')
+    else if (!mission) f.issue(agent, 'order:enter', { target: transport.id })
+    return
+  }
+  for (const radius of [1, 2, 3])
+    for (const p of ring(agent, 1, 1, radius)) {
+      if (!pad(p) || !area(p) || area(p) !== area(agent)) continue
+      const via = fly(transport, p, transport)
+      if (!via) continue
+      assigned.add(agent.id)
+      f.move(transport, via)
+      return
+    }
+}
+
 export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
   for (const r of f.force) {
     if (!['tany', 'boris', 'yuripr'].includes(r.type) || f.assigned.has(r.id)) continue
@@ -137,11 +298,7 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
     const nearby = f.enemies.find(
       (p) => !building(f.products[p.type]!) && distance(p, r) <= 7 ** 2 && reachable(p),
     )
-    const ship =
-      r.type === 'tany' &&
-      f.enemies.find((p) => f.products[p.type]!.marine && distance(p, r) < 28 ** 2 && reachable(p))
     const target =
-      ship ||
       (!psy && nearby) ||
       targets
         .filter(reachable)
@@ -156,7 +313,6 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
     if (
       f.contested &&
       f.land &&
-      !ship &&
       !wave.has(r.id) &&
       !f.beyondLine(r) &&
       f.beyondLine(target) &&
@@ -168,7 +324,6 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
     // is exposed. Within striking distance let the unit pick its proper weapon.
     if (
       route === 'amphibious' &&
-      !ship &&
       distance(r, target) > 12 ** 2 &&
       f.enemies.some((p) => f.armed(p) && distance(p, target) < 14 ** 2)
     ) {

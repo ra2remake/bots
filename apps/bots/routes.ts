@@ -2,9 +2,9 @@ import { building, CELL } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
-type Hazard = { at: Point; radius: number; base?: boolean; mobile?: boolean }
+type Hazard = { at: Point; radius: number; base?: boolean; mobile?: boolean; bombardment?: boolean }
 
-// Only public starts and this seat's current contacts. Air transports
+// Only public starts and this seat's own sightings. Air transports
 // care about AA on the flight, but the landing must be safe on foot too.
 function hazards(f: Front, air: boolean) {
   const zones: Hazard[] = []
@@ -32,7 +32,12 @@ function hazards(f: Front, air: boolean) {
     if (f.tag(r.type, 'open') && (r.combat?.passengers || r.type === 'nabnkr'))
       range = Math.max(range, air ? (r.type === 'bfrt' ? 8 : 0) : 7)
     if (!range) continue
-    zones.push({ at: f.center(r), radius: range + (building(d) ? 2 : 1.5), mobile: !building(d) })
+    zones.push({
+      at: f.center(r),
+      radius: range + (building(d) ? 2 : 1.5),
+      mobile: !building(d),
+      bombardment: d.marine && range >= 16,
+    })
   }
   return zones
 }
@@ -46,7 +51,8 @@ const sky = new WeakMap<Front, Hazard[]>()
 export function passage(
   f: Front,
   movement: string,
-  mission: 'neutral' | 'engineer' | 'assault' | 'spy' = 'neutral',
+  mission: 'neutral' | 'engineer' | 'assault' | 'spy' | 'bridge' = 'neutral',
+  avoid: readonly Hazard[] = [],
 ) {
   const air = movement === 'air'
   const cache = air ? sky : ground
@@ -56,6 +62,11 @@ export function passage(
           .filter((r) => f.tag(r.type, 'detect-disguise') && !r.combat?.disabled)
           .map((r): Hazard => ({ at: r, radius: Math.max(4, f.products[r.type]!.sensors) }))
       : cache.get(f)
+  // A crew's last sightings must not change another mission's cached hazards.
+  if (avoid.length) {
+    if (!zones) cache.set(f, (zones = hazards(f, air)))
+    zones = zones.concat(avoid)
+  }
   function obstruction(a: Point, b: Point, goal: Point) {
     const dx = b.x - a.x,
       dy = b.y - a.y
@@ -74,7 +85,9 @@ export function passage(
         zone.base &&
         zone.radius >= 12 &&
         distance(goal, at) > (zone.radius + buffer) ** 2
-      const radius = zone.radius + (transit ? buffer : 0)
+      // A slow anti-structure salvo cannot police every footpath within
+      // a ship's strategic reach. Keep a buffer at the actual shore.
+      const radius = mission === 'bridge' && zone.bombardment ? 9 : zone.radius + (transit ? buffer : 0)
       // Only a raid can enter its destination base. A turret protecting
       // that same base still blocks the route.
       if (zone.base && mission !== 'neutral' && distance(goal, at) < 21 ** 2) continue

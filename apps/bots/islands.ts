@@ -88,14 +88,20 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
     // The original target may have fallen while unloading. Let a crew
     // already on this island finish a nearby claim before sailing again.
     const crew = landed.find((r) => distance(r, site) <= 16 ** 2 && connected('foot', r, site))
+    const target = f.rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
     const score = crew
       ? distance(crew, site) - 300
       : continuing
         ? -1
         : (distance(from, site) + own * 0.25) /
-          (d.income ? 3 : d.special || f.profile[site.type]!.factory ? 2 : 1)
+          (d.income
+            ? d.initial && !target?.owner
+              ? 5
+              : 3
+            : d.special || f.profile[site.type]!.factory
+              ? 2
+              : 1)
     if (score >= cost) continue
-    const target = f.rows.find((r) => r.x === site.x && r.y === site.y && r.type === site.type)
     if (
       (target?.owner &&
         ((!f.tag(target.type, 'tech-site') && !f.profile[target.type]!.factory) ||

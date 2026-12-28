@@ -1,4 +1,5 @@
 import { island } from './islands.js'
+import { repairLane } from './bridges.js'
 import {
   building,
   CELL,
@@ -296,13 +297,15 @@ function splitsRoad(f: Front, type: string, site: Point, movement: string, spans
   }
   // An approach along the edge of a plateau may end inside this crop.
   // Don't seal friendly vehicles into that dead end with the last wall.
-  for (const group of [f.armor, f.teammates])
+  for (const group of [f.my, f.teammates])
     for (const r of group) {
       if (
         Math.abs(r.x - center.x) >= radius ||
         Math.abs(r.y - center.y) >= radius ||
-        f.products[r.type]!.group !== 'vehicle' ||
-        f.units[r.type]!.movement !== movement
+        !(
+          f.tag(r.type, 'engineer') ||
+          (f.products[r.type]!.group === 'vehicle' && f.units[r.type]!.movement === movement)
+        )
       )
         continue
       const id = after(r)
@@ -386,6 +389,7 @@ function reserveExits(f: Front) {
   const { b, my, products } = f
   const busy = f.blocked().copy()
   for (const k of f.roads.bridgeLanes) busy.add(k)
+  if (f.gaps.size) for (const k of repairLane(f)) busy.add(k)
   for (const r of f.teammates.length ? [...my, ...f.teammates] : my) {
     const box = products[r.type]!
     if (box.unload) {

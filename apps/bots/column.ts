@@ -1,5 +1,6 @@
 import { nearest, partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, groundReach, type Front } from './front.js'
+import { repairLane } from './bridges.js'
 
 export type Cover = { at: Point; range: number; weight: number }
 
@@ -47,10 +48,11 @@ export function columnAdvance(f: Front, r: Row, goal: Point, sites: Row[]) {
   const path = f.roads.path(r, at)
   if (!path) return
   const busy = f.blocked()
+  const repair = f.gaps.size && repairLane(f)
   for (let i = Math.min(6, path.length) - 1; i >= 1; i--) {
     const step = path[i]!
     const k = step.y * f.b.width + step.x
-    if (busy.has(k) || step.under) continue
+    if (busy.has(k) || step.under || (repair && repair.has(k))) continue
     busy.add(k)
     return step
   }

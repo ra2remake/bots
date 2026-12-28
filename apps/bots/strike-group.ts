@@ -16,6 +16,131 @@ type Muster = Point & { readyAt: number }
 type Assault = Point & { target: number; until: number; ids: number[]; shielded: boolean }
 const inside = (p: Point, q: Point, r = 1) => Math.max(Math.abs(p.x - q.x), Math.abs(p.y - q.y)) <= r
 
+// Cache only public terrain. At cast time check the actual locomotors,
+// offsets, obstructions and friendly traffic again for this observer.
+const dropCells = new WeakMap<Briefing, { sea: number[]; land: number[] }>()
+function dropTerrain(b: Briefing) {
+  const saved = dropCells.get(b)
+  if (saved) return saved
+  const result = { sea: [] as number[], land: [] as number[] }
+  for (let y = 0; y < b.tiles.length; y++)
+    for (let x = 0; x < b.width; x++) {
+      const key = y * b.width + x
+      if (b.bridges[key]) continue
+      const tile = b.terrain[b.tiles[y]![x]!]
+      if (tile?.float && !tile.track) result.sea.push(key)
+      else if (tile?.track && !tile.float) result.land.push(key)
+    }
+  dropCells.set(b, result)
+  return result
+}
+
+type Victims = { at: Point; squad: Row[]; sea: boolean }
+function enemyFormations(f: Front, radius: number) {
+  const { b, products, units, tag } = f
+  const groups = new Map<number, Victims>()
+  for (const r of f.enemies) {
+    const d = products[r.type]!,
+      move = units[r.type]!.movement
+    if (
+      building(d) ||
+      move === 'air' ||
+      r.combat?.missile ||
+      r.combat?.shield ||
+      r.combat?.erasing ||
+      r.combat?.phasing ||
+      r.combat?.lifted ||
+      r.combat?.leaping ||
+      r.combat?.controlled ||
+      tag(r.type, 'chronojump') ||
+      !f.armed(r) ||
+      (d.group !== 'infantry' && (move === 'hover' || move === 'amphibious'))
+    )
+      continue
+    // A square on the coast can contain both fleets and ground units.
+    // Score each destination separately. Only one side would be stranded.
+    const sea = d.group !== 'naval'
+    for (let y = Math.max(0, r.y - radius); y <= Math.min(b.tiles.length - 1, r.y + radius); y++)
+      for (let x = Math.max(0, r.x - radius); x <= Math.min(b.width - 1, r.x + radius); x++) {
+        const key = 2 * (y * b.width + x) + Number(sea)
+        let group = groups.get(key)
+        if (!group) groups.set(key, (group = { at: { x, y }, squad: [], sea }))
+        group.squad.push(r)
+      }
+  }
+  return groups.values()
+}
+
+// The source square is frozen immediately, with no friendly anchor.
+// Check every offset against the terrain used by that unit's locomotor.
+function displaceEnemy(f: Front, caster: Row, assembling: boolean) {
+  const { b, products, units } = f
+  const radius = products[caster.type]!.range
+  const friendly = [...f.my, ...f.teammates].filter(
+    (r) => !building(products[r.type]!) && units[r.type]!.movement !== 'air',
+  )
+  const alliedTraffic = (at: Point, margin: number) =>
+    friendly.some(
+      (r) => inside(r, at, margin) || (r.combat?.moving && inside(r.combat.moving, at, margin)),
+    )
+  const choices: (Victims & { score: number })[] = []
+  for (const group of enemyFormations(f, radius)) {
+    const { at, squad, sea } = group
+    const siege = !sea && squad.some((r) => f.siegeFleet.includes(r))
+    if (!siege && squad.length < (sea ? 3 : 2)) continue
+    const urgent = siege || squad.some((r) => f.attackers.has(r.id) || f.near(r))
+    const value = squad.reduce((v, r) => v + units[r.type]!.cost, 0)
+    const minimum = assembling && !urgent ? 4000 : sea ? 1800 : 1500
+    if ((!siege && value < minimum) || alliedTraffic(at, radius)) continue
+    const score =
+      value +
+      (siege ? 2400 : 0) +
+      (urgent ? 1100 : 0) -
+      squad.reduce((sum, r) => sum + distance(r, at), 0)
+    choices.push({ ...group, score })
+  }
+  if (!choices.length) return false
+  const cells = dropTerrain(b)
+  const busy = f.blocked()
+  // Test a bounded number of distinct formations per surface. A map
+  // with tiny ponds may have room for a much smaller second formation.
+  const examined = { sea: new Set<string>(), land: new Set<string>() }
+  for (const { at, squad, sea } of choices.sort((a, b) => b.score - a.score)) {
+    const surface = sea ? 'sea' : 'land'
+    const tested = examined[surface]
+    if (!cells[surface].length || tested.size >= 6) continue
+    const ids = squad.map((r) => r.id).join(',')
+    if (tested.has(ids)) continue
+    tested.add(ids)
+    for (const key of cells[surface]) {
+      const x = key % b.width,
+        y = Math.floor(key / b.width)
+      if (busy.has(key) || inside({ x, y }, at, 2 * radius)) continue
+      if (
+        !squad.every((r) => {
+          const tx = x + r.x - at.x,
+            ty = y + r.y - at.y,
+            k = ty * b.width + tx
+          const kind = b.tiles[ty]?.[tx],
+            tile = kind && b.terrain[kind]
+          return (
+            tile &&
+            !b.bridges[k] &&
+            !busy.has(k) &&
+            (sea ? tile.float : tile.track) &&
+            (products[r.type]!.group === 'infantry' || !tile[units[r.type]!.movement])
+          )
+        })
+      )
+        continue
+      if (alliedTraffic({ x, y }, radius + 3)) continue
+      f.issue(caster, 'order:special', { fromX: at.x, fromY: at.y, x, y })
+      return true
+    }
+  }
+  return false
+}
+
 function value(f: Front, r: Row) {
   if (r.combat?.shield || r.combat?.construction?.reverse || r.combat?.c4) return 0
   const d = f.products[r.type]!
@@ -254,7 +379,7 @@ export class StrikeGroup {
     // A well-funded factory can fill a whole 3x3, but a fresh column
     // needs time to train and park before the charge is ready.
     const assemble = f.h.credits >= 10000 ? 3600 : 2400
-    const caster = f.my.find((r) => {
+    const casters = f.my.filter((r) => {
       const d = f.products[r.type]!
       return (
         d.special === 'teleport' &&
@@ -263,6 +388,12 @@ export class StrikeGroup {
         (r.own?.status?.charge ?? 0) >= d.charge - assemble
       )
     })
+    const charged = casters.find((r) => r.own?.status?.charge === f.products[r.type]!.charge)
+    const caster = charged ?? casters[0]
+    if (charged && !f.h.low && displaceEnemy(f, charged, !!this.muster)) {
+      this.muster = undefined
+      return
+    }
     if (
       !caster ||
       rescue ||

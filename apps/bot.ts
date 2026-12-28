@@ -19,6 +19,7 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import type { Info, Row, Signal, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
 import { makeRoom, site } from './bots/construction.js'
 import { passage } from './bots/routes.js'
+import { bridgeTask, canDispatch } from './bots/bridges.js'
 import { emergencySale, oilRecovery } from './bots/economy.js'
 import { occupied } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '@ra2remake/engine/apps/briefing.js'
@@ -200,19 +201,30 @@ export class Bot {
       this.gaps.clear()
       this.repair = undefined
     }
-    if (this.repair?.approaching && !my.some((r) => r.id === this.repair!.crew)) {
+    const crew = this.repair && my.find((r) => r.id === this.repair!.crew)
+    const order = crew?.own?.order
+    // The maneuver controller turns a repeated, blocked enter into a
+    // move to the edge. The crew is still working on the same crossing.
+    if (
+      this.repair &&
+      order?.kind === 'move' &&
+      !crew?.own?.status?.mission &&
+      this.b.repairHuts.some(
+        (h) => h.group === this.repair!.group && dist(order.destination, h) <= 5 ** 2,
+      )
+    )
+      this.repair.approaching = true
+    if (this.repair?.approaching && !crew) {
       this.repairAfter = this.last + 1800
       this.repair = undefined
     }
-    if (
-      this.repair &&
-      !this.repair.approaching &&
-      !my.some((r) => r.id === this.repair!.crew && r.own?.status?.mission?.kind === 'enter')
-    ) {
+    if (this.repair && !this.repair.approaching && crew?.own?.status?.mission?.kind !== 'enter') {
       for (const k of this.gaps)
         if (bridges[k]!.group === this.repair.group) {
-          if (this.campaign && (h.bridgeDamage[k] ?? 0) >= bridgeStrength)
-            this.repairAfter = this.last + 1800
+          if (this.campaign && (h.bridgeDamage[k] ?? 0) >= bridgeStrength) {
+            const blocked = crew?.own?.status?.pathBlocked
+            this.repairAfter = this.last + (blocked ? 180 : 1800)
+          }
           this.gaps.delete(k)
           dirty = true
         }
@@ -696,13 +708,23 @@ export class Bot {
     }
     const threats = enemy.filter((t) => dist(t, home) < 225)
     const repairing = this.repair && my.find((r) => r.id === this.repair!.crew)
-    const engineer =
-      repairing ??
-      my.find(
-        (r) =>
-          role(r.type, 'engineer') &&
-          (!this.campaign || (field.near(r) && field.idle(r) && field.ready(r))),
-      )
+    const huts = field.damagedHuts
+    const stuck = repairing && field.idle(repairing) && repairing.own?.status?.pathBlocked
+    const idleCrew =
+      repairing && !stuck
+        ? [repairing]
+        : this.campaign && !huts.length
+          ? []
+          : my.filter(
+              (r) =>
+                role(r.type, 'engineer') &&
+                (!this.campaign ||
+                  (field.idle(r) &&
+                    field.ready(r) &&
+                    !field.assigned.has(r.id) &&
+                    (r === repairing || field.near(r) || huts.some((h) => dist(h, r) <= 16 ** 2)))),
+            )
+    let engineer = idleCrew[0]
     const crew = select('infantry', (id) => role(id, 'engineer'))
     const key = (p: Point) => p.x + p.y * b.width
     const sites = b.sites.filter(
@@ -713,7 +735,7 @@ export class Bot {
       bridgeGroup: number | undefined,
       contact: Row | undefined,
       best = Infinity
-    const route = this.campaign && this.gaps.size ? passage(field, foot) : undefined
+    const route = this.campaign && this.gaps.size ? passage(field, foot, 'bridge') : undefined
     // Bridge repairs are separate from neutral captures. Recheck a live
     // entry when an enemy column arrives along the previously clear road.
     const mission = repairing?.own?.status?.mission
@@ -730,40 +752,15 @@ export class Bot {
         }
       }
     }
-    const sendCrew =
-      !this.campaign ||
-      (tick >= this.repairAfter &&
-        field.threats.length < 2 &&
-        (engineer ||
-          (h.credits >= 800 &&
-            field.count('yard') &&
-            !my.some((r) => role(r.type, 'engineer') && r.own!.status?.mission?.kind === 'exit'))))
     if (
-      !rescue &&
+      huts.length &&
+      (!rescue || (this.campaign && engineer)) &&
       (!this.repair || this.repair.approaching) &&
-      sendCrew &&
-      this.gaps.size &&
-      (engineer || crew)
+      (engineer || crew) &&
+      (!this.campaign || (tick >= this.repairAfter && canDispatch(field, !!engineer)))
     ) {
-      const groups = new Set([...this.gaps].map((k) => b.bridges[k]!.group))
-      const from = engineer ?? home
-      for (const hut of b.repairHuts) {
-        if (hut.group === undefined || !groups.has(hut.group)) continue
-        if (this.repair && this.repair.group !== hut.group) continue
-        const actual = rows.find((r) => r.x === hut.x && r.y === hut.y && r.type === hut.type)
-        if (!actual && (mask.has(key(hut)) || (h.satellite && !h.blind.includes(key(hut))))) continue
-        const box = products[hut.type]!
-        for (const at of ring(hut, box.width, box.height)) {
-          const d = dist(at, from)
-          if (d >= best || (!island && d > 24 ** 2) || !this.connected(foot, from, at)) continue
-          const via = route ? route(from, at, engineer) : at
-          if (!via) continue
-          destination = via
-          contact = via === at ? actual : undefined
-          bridgeGroup = hut.group
-          best = d
-        }
-      }
+      const task = bridgeTask(field, idleCrew, foot, island, this.repair?.group, route)
+      if (task) ({ destination, contact, bridgeGroup, engineer } = task)
     }
     if (this.repair?.approaching && !destination) {
       if (repairing && !field.idle(repairing)) field.issue(repairing, 'order:stop')
@@ -789,7 +786,14 @@ export class Bot {
       }
     }
     if (destination && engineer && !engineer.own?.status?.mission) {
-      if (contact) {
+      // Keep ownership of a long approach until the engineer is close
+      // enough to enter. This also survives a maneuver's final sidestep.
+      const moving = engineer.own?.order.kind === 'move'
+      const approach =
+        this.campaign &&
+        bridgeGroup !== undefined &&
+        dist(engineer, destination) > (moving || this.repair?.approaching ? 3 : 24) ** 2
+      if (contact && !approach) {
         send('order:enter', { entity: engineer.id, target: contact.id })
         if (bridgeGroup !== undefined) this.repair = { crew: engineer.id, group: bridgeGroup }
       } else if (bridgeGroup !== undefined && this.campaign) {

@@ -59,8 +59,8 @@ export function miningPosts(f: Front, depots: Point[]) {
 const fireByFront = new WeakMap<Front, (at: Point, margin?: number) => boolean>()
 // Include the deployed weapon and any occupants. Mobile enemies need
 // room to close during construction and while the crew is on its way.
-export function groundFire(f: Front, foundation?: { width: number; height: number }) {
-  const saved = !foundation && fireByFront.get(f)
+export function groundFire(f: Front, foundation?: { width: number; height: number }, clearing = false) {
+  const saved = !foundation && !clearing && fireByFront.get(f)
   if (saved) return saved
   const zones: { at: Point; range: number }[] = []
   for (const r of f.enemies) {
@@ -68,13 +68,17 @@ export function groundFire(f: Front, foundation?: { width: number; height: numbe
     if (r.combat?.disabled || profile.worker) continue
     const d = f.products[r.type]!
     const range = r.combat?.passengers ? Math.max(6, profile.range) : profile.range
-    if (range) zones.push({ at: f.center(r), range: range + (foundation ? 0 : building(d) ? 1 : 3) })
+    // A slow ship missile cannot prevent a short sidestep at the bridge.
+    // Keep the full envelope for construction, rallies and longer trips.
+    if (clearing && d.marine && f.tag(r.type, 'artillery') && range >= 16)
+      zones.push({ at: f.center(r), range: 9 })
+    else if (range) zones.push({ at: f.center(r), range: range + (foundation ? 0 : building(d) ? 1 : 3) })
   }
   const unsafe = (at: Point, margin = 0) =>
     zones.some(
       (z) => distance(foundation ? nearest(z.at, at, foundation) : at, z.at) <= (z.range + margin) ** 2,
     )
-  if (!foundation) fireByFront.set(f, unsafe)
+  if (!foundation && !clearing) fireByFront.set(f, unsafe)
   return unsafe
 }
 
