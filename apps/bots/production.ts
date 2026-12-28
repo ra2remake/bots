@@ -1,4 +1,4 @@
-import { site, seaway, fortify } from './construction.js'
+import { site, seaway, coastPriority, fortify } from './construction.js'
 import { type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { abundantOre, economy, recycle } from './economy.js'
@@ -280,13 +280,15 @@ export function produce(
     allies && tech && rich && land && !danger && !h.low && !count('gap')
       ? find('defense', 'gap')
       : undefined
-  const navalBase = my.some((r) => products[r.type]!.producers.includes('naval'))
+  const ports = my.filter((r) => products[r.type]!.producers.includes('naval'))
+  const navalBase = ports.length > 0
+  const secondCoast = ports.length < 2 && (bombardment || (tech && stock >= 2500 && tick >= 12000))
   const wantShips =
     naval &&
-    !navalBase &&
+    (!navalBase || secondCoast) &&
     !h.queues.structure.length &&
     (ferry ||
-      !land ||
+      (!land && stock >= 650) ||
       (bombardment && stock >= 1000) ||
       (tech && !mobilize && stock >= (allies ? 1800 : 3200) && (rich || !danger))) &&
     dockReady(naval)
@@ -694,13 +696,23 @@ export function produce(
     !h.queues.naval.length &&
     !f.queue.has('naval') &&
     stock >= (bombardment ? 550 : land ? 950 : 650) &&
-    (bombardment ||
-      my
-        .filter((r) => products[r.type]!.producers.includes('naval'))
-        .map(f.center)
-        .some(seaway(f)))
+    (bombardment || ports.map(f.center).some(seaway(f)))
   ) {
-    const ships = my.filter((r) => products[r.type]!.group === 'naval')
+    const water = f.zones('float').at
+    const priority = coastPriority(f)
+    const hulls = my.filter((r) => products[r.type]!.group === 'naval')
+    const rating = (r: Row) => {
+      const port = f.center(r)
+      const rank = priority(port)
+      if (!rank) return -1000
+      const fleet = hulls.filter((s) => water(s) === water(port))
+      return rank - fleet.length * 2 - (fleet.some((s) => tag(s.type, 'artillery')) ? 3 : 0)
+    }
+    const dock = ports.filter(f.ready).sort((a, b) => rating(b) - rating(a))[0]
+    if (dock && ports.length > 1 && !dock.own?.status?.primary && !f.assigned.has(dock.id))
+      f.issue(dock, 'order:deploy')
+    const ships = dock ? hulls.filter((s) => water(s) === water(f.center(dock))) : hulls
+    const afloat = (id: string) => ships.filter((s) => s.type === id).length
     const capital = ships.filter((r) => tag(r.type, 'artillery')).length
     const escort = allies ? 'dest' : 'sub'
     const screenSize = Math.min(4, Math.max(2, capital + 1))
@@ -708,7 +720,7 @@ export function produce(
     // to a carrier while hostile submarines are already in production.
     if (
       allies &&
-      !land &&
+      (!land || bombardment) &&
       !ships.length &&
       choices.includes(escort) &&
       f.enemies.some(
@@ -719,18 +731,18 @@ export function produce(
     )
       plan(escort)
     if (bombardment || capital) {
-      if (choices.includes(escort) && numbers(escort) < (bombardment ? screenSize : 1)) plan(escort)
-      if (allies && count('dolphin') < (bombardment ? 2 : 1)) plan(find('naval', 'dolphin'))
-      if (choices.includes(escort) && numbers(escort) < screenSize) plan(escort)
+      if (choices.includes(escort) && afloat(escort) < (bombardment ? screenSize : 1)) plan(escort)
+      if (allies && afloat('dlph') < (bombardment ? 2 : 1)) plan(find('naval', 'dolphin'))
+      if (choices.includes(escort) && afloat(escort) < screenSize) plan(escort)
     }
     if (ships.length < 10) {
-      if (allies && air && ships.length && !numbers('aegis') && choices.includes('aegis')) plan('aegis')
+      if (allies && air && ships.length && !afloat('aegis') && choices.includes('aegis')) plan('aegis')
       if ((land || ships.length || tech) && !ships.some((r) => tag(r.type, 'artillery')))
         plan(find('naval', 'artillery'))
-      if (allies && ships.length >= 2 && !count('dolphin')) plan(find('naval', 'dolphin'))
-      if (allies && !numbers('aegis') && ships.length >= 3 && choices.includes('aegis')) plan('aegis')
-      if (choices.includes(escort) && numbers(escort) < 2) plan(escort)
-      if (allies && !count('dolphin')) plan(find('naval', 'dolphin'))
+      if (allies && ships.length >= 2 && !afloat('dlph')) plan(find('naval', 'dolphin'))
+      if (allies && !afloat('aegis') && ships.length >= 3 && choices.includes('aegis')) plan('aegis')
+      if (choices.includes(escort) && afloat(escort) < 2) plan(escort)
+      if (allies && !afloat('dlph')) plan(find('naval', 'dolphin'))
       plan(find('naval', 'artillery'))
     }
   }

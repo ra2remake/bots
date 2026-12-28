@@ -137,7 +137,12 @@ export function outlet(p: Point, d: Briefing['products'][string]) {
 
 // Keep a real exit available on preplaced factories facing a cliff.
 // Parked units can move. Another foundation permanently seals the lane.
-export function vehicleOutlet(f: Front, r: Row, movement = 'track', home?: Point) {
+export function vehicleOutlet(
+  f: Pick<Front, 'b' | 'products' | 'foundations' | 'connected'>,
+  r: Row,
+  movement = 'track',
+  home?: Point,
+) {
   const d = f.products[r.type]!,
     gate = outlet(r, d)
   if (!gate) return
@@ -577,6 +582,18 @@ export function front(
   }
   roads.observe(rows, changed)
   const foundations = () => roads.foundations()
+  let access: Set<number> | undefined
+  const driveways = (): ReadonlySet<number> => {
+    if (access) return access
+    access = new Set<number>()
+    if (roads.bridgeLanes.size)
+      for (const r of [...producers, ...teammates]) {
+        if (!profile[r.type]!.factory || distance(home, r) > 36 ** 2) continue
+        const from = vehicleOutlet({ b, products, foundations, connected }, r)
+        if (from) for (const k of roads.driveway(from)) access.add(k)
+      }
+    return access
+  }
   // Idle vehicles often stop on the factory's only path out of a
   // crowded base. Stage them on distinct tiles within supporting fire.
   const stage = (r: Row) => {
@@ -615,6 +632,8 @@ export function front(
       .filter(
         (p) =>
           distance(p, r) > 4 ** 2 &&
+          !roads.bridgeLanes.has(p.y * b.width + p.x) &&
+          !driveways().has(p.y * b.width + p.x) &&
           !blocked().has(p.y * b.width + p.x) &&
           connected(units[r.type]!.movement, r, p) &&
           (!local || local(p)),
@@ -626,6 +645,8 @@ export function front(
       dest = [...ring(r, 1, 1, 5)].find(
         (p) =>
           local(p) &&
+          !roads.bridgeLanes.has(p.y * b.width + p.x) &&
+          !driveways().has(p.y * b.width + p.x) &&
           !blocked().has(p.y * b.width + p.x) &&
           [...ring(p)].filter((q) => local(q) && !blocked().has(q.y * b.width + q.x)).length >= 4,
       )
@@ -655,6 +676,7 @@ export function front(
     reserve,
     reserved,
     foundations,
+    driveways,
     roads,
     style,
     tick,

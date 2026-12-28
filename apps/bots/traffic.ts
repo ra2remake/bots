@@ -82,7 +82,7 @@ export function reopenRoad(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
 // in a one-cell lane, however, may never move without an explicit order.
 // Move only our own idle screen, before it is assigned another guard post.
 export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
-  if (!wave.size || f.tick % 45 || f.threats.length) return
+  if (f.tick % 45 || (!wave.size && !f.teammates.length)) return
   const waiting = f.armor.filter(
     (r) =>
       wave.has(r.id) &&
@@ -92,6 +92,17 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
       distance(r, f.home) <= 36 ** 2 &&
       !f.assigned.has(r.id),
   )
+  // Allied orders are private. A cluster of stationary tanks next to our
+  // base is enough to check for obstructions, even between our own waves.
+  const allies = f.teammates.filter(
+    (r) =>
+      f.tag(r.type, 'tank') &&
+      f.units[r.type]!.movement === 'track' &&
+      !r.combat?.moving &&
+      !r.combat?.deployed &&
+      distance(r, f.home) <= 24 ** 2,
+  )
+  if (allies.length >= 3) waiting.push(...allies)
   if (!waiting.length) return
   const key = (p: Point) => p.y * f.b.width + p.x
   const unsafe = groundFire(f)
@@ -111,8 +122,19 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
     if (f.units[r.type]!.movement === 'air') return r.combat?.parked && f.tag(r.type, 'transport')
     if (d.mcv || d.miner || d.worker) return false
     if (f.products[r.type]!.group === 'infantry')
-      return f.tag(r.type, 'basic') || f.tag(r.type, 'sentry') || d.scout
-    return f.products[r.type]!.group === 'vehicle' && !r.combat?.deployed && (d.armed || d.scout)
+      return (
+        f.tag(r.type, 'basic') ||
+        f.tag(r.type, 'sentry') ||
+        f.tag(r.type, 'engineer') ||
+        f.tag(r.type, 'suicide') ||
+        f.tag(r.type, 'antiair') ||
+        d.scout
+      )
+    return (
+      f.products[r.type]!.group === 'vehicle' &&
+      !r.combat?.deployed &&
+      (d.armed || d.scout || f.tag(r.type, 'transport'))
+    )
   })
   if (!screen.length) return
   waiting.sort((a, b) => distance(a, f.objective) - distance(b, f.objective))
@@ -120,6 +142,7 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
   // rifleman straight into the neighbouring column would block it.
   const lane = new Set<number>()
   const blockers = new Set<number>()
+  for (const k of f.driveways()) blockers.add(k)
   for (let i = 0; i < Math.min(5, waiting.length); i++) {
     const lead = waiting[((f.tick / 45) * 5 + i) % waiting.length]!
     const at = columnGoal(f, lead, f.objective, sites)
@@ -150,7 +173,7 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
   }
   let moved = 0
   for (const r of screen) {
-    if (!blockers.has(key(r)) || unsafe(r)) continue
+    if (!blockers.has(key(r)) || unsafe(r) || f.threats.some((e) => distance(e, r) < 10 ** 2)) continue
     const movement = f.units[r.type]!.movement
     const foot = f.products[r.type]!.group === 'infantry'
     const occupied = (k: number) => busy.has(k) && (!foot || (squads.get(k) ?? 3) >= 3)
@@ -167,7 +190,16 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
     let dest: Point | undefined
     for (let n = 1; !dest && n <= 8; n++)
       for (const p of ring(r, 1, 1, n)) {
-        if (lane.has(key(p)) || occupied(key(p)) || !local(p) || unsafe(p) || f.beyondLine(p)) continue
+        if (
+          lane.has(key(p)) ||
+          f.roads.bridgeLanes.has(key(p)) ||
+          f.driveways().has(key(p)) ||
+          occupied(key(p)) ||
+          !local(p) ||
+          unsafe(p) ||
+          f.beyondLine(p)
+        )
+          continue
         dest = p
         break
       }

@@ -190,6 +190,11 @@ function defenseAim(f: Front, type: string): Aim {
 // A dock on a small inland pond is of no use to a bombardment fleet.
 // Test each connected body of water just once per siting decision.
 export function seaway(f: Front, allowTransport = false) {
+  const rank = coastPriority(f, allowTransport)
+  return (at: Point) => rank(at) > 0
+}
+
+export function coastPriority(f: Front, allowTransport = false) {
   const ship = Object.keys(f.products).find(
     (id) =>
       f.products[id]!.group === 'naval' &&
@@ -215,7 +220,7 @@ export function seaway(f: Front, allowTransport = false) {
   )
   const objectives = assets.length ? assets.map(f.center) : f.starts
   const region = f.zones(movement).at
-  const waters = new Map<number, boolean>()
+  const waters = new Map<number, number>()
   const inRange = (area: number, target: Point) => {
     if (region(target) === area) return true
     // Only existence matters. Scan the disk without allocating ring points.
@@ -235,19 +240,29 @@ export function seaway(f: Front, allowTransport = false) {
     const area = region(at)
     const found = waters.get(area)
     if (found !== undefined) return found
-    const useful =
-      !!(landing && f.connected('hover', at, landing.shore) && f.connected('hover', at, f.home)) ||
-      (area > 0 && objectives.some((target) => inRange(area, target)))
-    // Impassable cells have no shared component, even if hovercraft can land.
-    if (area > 0) waters.set(area, useful)
-    return useful
+    const ferry = landing && f.connected('hover', at, landing.shore) && f.connected('hover', at, f.home)
+    if (!area) return ferry ? 1 : 0
+    // A carrier on the far side of an island cannot be intercepted from
+    // the nearest beach. Rank each navigable body of water just once.
+    let score = ferry ? 1 : 0
+    for (const r of assets) {
+      if (!f.products[r.type]!.marine || region(f.center(r)) !== area) continue
+      score = Math.max(
+        score,
+        f.tag(r.type, 'artillery') ? 12 : f.products[r.type]!.producers.includes('naval') ? 7 : 5,
+      )
+    }
+    if (!score && objectives.some((target) => inRange(area, target))) score = 1
+    if (score && f.starts.some((target) => inRange(area, target))) score += 1
+    waters.set(area, score)
+    return score
   }
 }
 
 // A factory may still reach open space behind the base after the only
 // road to the front is sealed. Compare the roads entering a small square
 // before and after construction, including auto-linked sections of wall.
-// A pocket enclosed by the new building need not carry through traffic.
+// An empty pocket enclosed by the new building need not carry traffic.
 function splitsRoad(f: Front, type: string, site: Point, movement: string, spans?: ReadonlySet<number>) {
   const { b, products } = f
   const box = products[type]!
@@ -270,6 +285,20 @@ function splitsRoad(f: Front, type: string, site: Point, movement: string, spans
     const id = after(p)
     if (id && !exits.has(id)) exits.set(id, p)
   }
+  // An approach along the edge of a plateau may end inside this crop.
+  // Don't seal friendly vehicles into that dead end with the last wall.
+  for (const group of [f.armor, f.teammates])
+    for (const r of group) {
+      if (
+        Math.abs(r.x - center.x) >= radius ||
+        Math.abs(r.y - center.y) >= radius ||
+        f.products[r.type]!.group !== 'vehicle' ||
+        f.units[r.type]!.movement !== movement
+      )
+        continue
+      const id = after(r)
+      if (id && !exits.has(id)) exits.set(id, r)
+    }
   if (exits.size < 2) return false
   const before = localAreas(b, center, movement, radius, solid)
   const roads = new Set<number>()
@@ -347,6 +376,7 @@ function factoryAccess(f: Front, type: string) {
 function reserveExits(f: Front) {
   const { b, my, products } = f
   const busy = f.blocked().copy()
+  for (const k of f.roads.bridgeLanes) busy.add(k)
   for (const r of f.teammates.length ? [...my, ...f.teammates] : my) {
     const box = products[r.type]!
     if (box.unload) {
@@ -377,6 +407,7 @@ function wallSite(
   tried?: ReadonlySet<string>,
 ) {
   const { b, products, my, tag, provides } = f
+  for (const k of f.driveways()) busy.add(k)
   const d = products[type]!
   const key = (p: Point) => p.y * b.width + p.x
   const built = new Set(my.filter((r) => r.type === type).map(key))
@@ -452,6 +483,12 @@ function cleared(f: Front) {
   const ids = new Set(movers.map((r) => r.id))
   const mask = f.layout(f.rows.filter((r) => !ids.has(r.id)))
   return { movers, vacant: { ...f, blocked: () => mask } }
+}
+
+export function hasPlot(f: Front, type: string) {
+  if (site(f, type, true)) return true
+  const clear = cleared(f)
+  return !!clear && !!site(clear.vacant, type, true)
 }
 
 export function makeRoom(f: Front, type: string, tried: ReadonlySet<string>) {
@@ -672,12 +709,44 @@ export function fortify(f: Front, earlyYard: boolean) {
   }
 }
 
+// On cramped plateaus, leave a native factory plot even if a captured
+// plant can already build tanks. Its tech tree may be different.
+function openingPlot(f: Front, busy: PlacementMask) {
+  if (
+    f.tick > 9000 ||
+    !f.close ||
+    f.my.some((r) => f.profile[r.type]!.factory && f.products[r.type]!.faction === f.h.faction)
+  )
+    return
+  const type = Object.keys(f.products).find(
+    (id) => f.profile[id]?.factory && f.products[id]!.faction === f.h.faction,
+  )
+  const yard = f.my.find((r) => f.tag(r.type, 'yard'))
+  if (!type || !yard) return
+  const d = f.products[type]!,
+    box = f.products[yard.type]!
+  const candidates: Point[] = []
+  for (let y = yard.y - d.height - d.adjacent; y <= yard.y + box.height + d.adjacent; y++)
+    for (let x = yard.x - d.width - d.adjacent; x <= yard.x + box.width + d.adjacent; x++) {
+      const at = { x, y }
+      if (siteClear(f.b, d, f.units[type]!.movement, at, busy)) candidates.push(at)
+      if (candidates.length > 45) return
+    }
+  const access = factoryAccess(f, type)
+  const enemy = f.starts[0]!
+  const plot = candidates
+    .sort((a, b) => distance(b, enemy) - distance(a, enemy))
+    .find((p) => access?.(p) === 0)
+  return plot && { plot, d }
+}
+
 export function site(f: Front, type: string, campaign: boolean, tried?: ReadonlySet<string>) {
   const { b, my, home, products, units, tag, center, connected, objective } = f
   const d = products[type]!,
     busy = campaign ? reserveExits(f) : f.blocked().copy()
   if (!campaign) for (const p of b.minerals) busy.add(p.y * b.width + p.x)
   if (campaign && tag(type, 'wall')) return wallSite(f, type, busy, false, tried)
+  if (campaign && d.group === 'defense') for (const k of f.driveways()) busy.add(k)
   if (
     campaign &&
     sentry(type) &&
@@ -693,6 +762,19 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     if (remote) return remote
   }
   const anchors = my.filter((r) => products[r.type]!.anchor)
+  const factory = d.producers.includes('vehicle')
+  const saved = campaign && !factory && !d.producers.includes('naval') ? openingPlot(f, busy) : undefined
+  // A cramped island may have no 5x3 plot left. Use only the allied
+  // construction yards that the current match actually permits.
+  if (campaign && b.allyBase && (factory || d.producers.includes('naval')))
+    for (const ally of f.teammates)
+      if (
+        tag(ally.type, 'yard') &&
+        products[ally.type]!.anchor &&
+        f.ready(ally) &&
+        (!factory || (distance(home, ally) <= 28 ** 2 && connected('track', home, ally)))
+      )
+        anchors.push(ally)
   const proc = d.provides.includes('proc')
   // Avoid losing adjacent power stations and the yard to the same bomb.
   const generators =
@@ -701,7 +783,18 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
       : []
   const bunker = campaign && d.group === 'defense' && tag(type, 'open')
   const crew = bunker ? my.filter((r) => tag(r.type, 'occupy')) : []
-  const dock = d.producers.includes('naval') && campaign ? seaway(f, true) : undefined
+  const dock = d.producers.includes('naval') && campaign ? coastPriority(f, true) : undefined
+  const water = dock && f.zones('float').at
+  const ports = (rows: readonly Row[]) =>
+    new Set(
+      rows.filter((r) => products[r.type]!.producers.includes('naval')).map((r) => water!(center(r))),
+    )
+  const served = water && ports(my)
+  const allied = water && ports(f.teammates)
+  // Do not spend the first escort's budget opening an unrelated coast
+  // while our existing port is under naval bombardment.
+  const besieged =
+    water && served?.size && f.siegeFleet.length ? new Set(f.siegeFleet.map((r) => water(r))) : undefined
   // Reserve building reach for a gun before the defence queue opens.
   // A rear power plant can otherwise put every site at the pass out of
   // bounds. Never take the bonus for an exposed first generator.
@@ -785,8 +878,14 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
               )))
         )
           continue
-        if (dock && !dock(at)) continue
         let value = distance(at, aim)
+        if (dock && water) {
+          const area = water(at),
+            priority = dock(at)
+          if (!priority || served?.has(area)) continue
+          if (besieged && !besieged.has(area)) continue
+          value += (allied?.has(area) ? 450 : 0) - (priority - 1) * 380
+        }
         if (extend && distance(nearest(extend, p, d), extend) > 9 ** 2) value += 80
         if (aim.gate && aim.range) {
           const gap = distance(at, aim.gate)
@@ -836,6 +935,17 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           }
         }
         if (exposed) value += 800
+        if (campaign && f.driveways().size)
+          for (const cell of footprint(p, d))
+            if (f.driveways().has(cell.y * b.width + cell.x)) value += 450
+        if (
+          saved &&
+          x < saved.plot.x + saved.d.width &&
+          y < saved.plot.y + saved.d.height &&
+          x + d.width > saved.plot.x &&
+          y + d.height > saved.plot.y
+        )
+          value += 1100
         for (const q of generators) value += Math.max(0, 6 ** 2 - distance(q, at)) * 3
         if (value >= score) continue
         for (const q of ring(p, d.width, d.height))

@@ -6,6 +6,7 @@ import { distance, type Front, type TryEntry } from './front.js'
 import {
   crush,
   loadCrews,
+  fortresses,
   defend,
   canFire,
   protectRefinery,
@@ -41,7 +42,7 @@ import { Robots } from './robots.js'
 import { Recon } from './recon.js'
 import { diversify, homeFactory } from './technology.js'
 import { industry, openingRhinos, produce, research } from './production.js'
-import { securePosts, site } from './construction.js'
+import { securePosts, site, hasPlot } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
 
@@ -55,6 +56,7 @@ export class Campaign {
   private airUntil = 0
   private airStrength = 0
   private checkCoast = 0
+  private readonly retryPlots = new Map<string, number>()
   private nextWave = 0
   private nextHarass = 0
   private mineRaid: MineRaid | undefined
@@ -86,6 +88,7 @@ export class Campaign {
       airUntil: this.airUntil,
       airStrength: this.airStrength,
       checkCoast: this.checkCoast,
+      ...(this.retryPlots.size && { retryPlots: [...this.retryPlots] }),
       nextWave: this.nextWave,
       nextHarass: this.nextHarass,
       ...(this.mineRaid && { mineRaid: { ...this.mineRaid, ids: [...this.mineRaid.ids] } }),
@@ -111,6 +114,18 @@ export class Campaign {
     this.airUntil = integer(raw.airUntil, 'airUntil')
     this.airStrength = integer(raw.airStrength ?? (this.airUntil ? 1 : 0), 'airStrength', 0, 16)
     this.checkCoast = integer(raw.checkCoast ?? 0, 'checkCoast')
+    this.retryPlots.clear()
+    const plots = raw.retryPlots ?? []
+    check(Array.isArray(plots), 'INVALID_PLOTS')
+    for (const pair of plots) {
+      check(
+        Array.isArray(pair) &&
+          typeof pair[0] === 'string' &&
+          this.b.products[pair[0]]?.group === 'structure',
+        'INVALID_PLOT',
+      )
+      this.retryPlots.set(pair[0], integer(pair[1], 'retryPlot'))
+    }
     this.nextWave = integer(raw.nextWave, 'nextWave')
     this.nextHarass = integer(raw.nextHarass ?? 0, 'nextHarass')
     this.mineRaid = undefined
@@ -174,6 +189,10 @@ export class Campaign {
     this.wave.clear()
     for (const id of raw.wave) this.wave.add(integer(id, 'wave', 1))
   }
+  noPlot(type: string, tick: number) {
+    this.retryPlots.set(type, tick + 450)
+  }
+
   step(f: Front, oil: boolean, rescue: boolean, bridge: Row | undefined, repair: boolean) {
     const { h, tick, my, enemies, units, tag, products, send, queue } = f
     // A disguise may conceal a unit already under someone else's control.
@@ -236,6 +255,27 @@ export class Campaign {
         (h.faction === 'soviet' && f.land && f.count('tank') < 6))
     const ferry = !rescue && expedition(f, this.raid.carrier)
     const request = this.raid.step(f, holdVehicles, rescue)
+    if (!rescue && !h.queues.structure.length) {
+      // Preflight the first native factory and recheck failed projects
+      // before spending more time on them. Other production stays open.
+      const native = (id: string) => f.profile[id]!.factory && products[id]!.faction === h.faction
+      const missing = !my.some((r) => native(r.type))
+      for (let i = f.choices.length - 1; i >= 0; i--) {
+        const id = f.choices[i]!,
+          retry = this.retryPlots.get(id)
+        if (retry === undefined && !(missing && native(id))) continue
+        if (retry === undefined || tick >= retry) {
+          if (hasPlot(f, id)) {
+            this.retryPlots.delete(id)
+            continue
+          }
+          this.noPlot(id, tick)
+        }
+        f.choices.splice(i, 1)
+        if (f.power === id)
+          f.power = f.choices.find((t) => products[t]!.group === 'structure' && products[t]!.power > 0)
+      }
+    }
     if (!rescue) homeFactory(f)
     const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
     if (!rescue) recallTransports(f)
@@ -280,6 +320,7 @@ export class Campaign {
     if (tick >= 1800 || f.count('yard') || f.count('mcv') > 1) this.expansion.recover(f)
     if (!oil && !rescue && f.count('yard')) this.expansion.step(f)
     const tryEntry = this.entryLimiter(f)
+    fortresses(f, tryEntry, rescue)
     if (!rescue && !staffBunker(f)) reactors(f, tryEntry)
     this.recon.step(f, oil, repair, rescue, tryEntry)
     this.strike.step(f, this.wave, rescue)

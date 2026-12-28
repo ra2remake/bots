@@ -586,6 +586,7 @@ export class Bot {
         send('build:place', { type: head.type, ...at })
       } else {
         send('build:cancel', { lane })
+        if (lane === 'structure') this.campaign?.noPlot(head.type, tick)
         this.tried.clear()
       }
     }

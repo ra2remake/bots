@@ -15,6 +15,9 @@ import { elevation } from './front.js'
 // Use the engine's ramp, corner and bridge rules with this seat's known
 // obstacles. Do not treat a queue of mobile tanks as a permanent road cut.
 export class Roads {
+  readonly bridgeLanes = new Set<number>()
+  private readonly decks: Point[] = []
+  private readonly routes = new Map<number, number[]>()
   private readonly terrain
   private solid: PlacementMask | undefined
   private lanes: PlacementMask | undefined
@@ -31,6 +34,57 @@ export class Roads {
     private readonly terrainZones: ReturnType<typeof staticRegions>,
   ) {
     const { width, tiles, diagonal, levels, underDeck, terrain } = b
+    // Mark the carriageway and the first few cells of each approach.
+    // A deck consists of several damage groups, not necessarily stored
+    // in the direction of travel. Measure its contiguous footprint.
+    const remaining = new Set(Object.keys(b.bridges).map(Number))
+    for (const start of remaining) {
+      const deck = [start]
+      remaining.delete(start)
+      let left = width,
+        right = 0,
+        top = tiles.length,
+        bottom = 0
+      for (const k of deck) {
+        const x = k % width,
+          y = Math.floor(k / width)
+        left = Math.min(left, x)
+        right = Math.max(right, x)
+        top = Math.min(top, y)
+        bottom = Math.max(bottom, y)
+        for (const next of [k - width, k + width, k - 1, k + 1])
+          if (Math.abs((next % width) - x) <= 1 && remaining.delete(next)) deck.push(next)
+      }
+      for (const k of deck) {
+        this.bridgeLanes.add(k)
+        this.decks.push({ x: k % width, y: Math.floor(k / width) })
+        for (const step of [-1, 1, -width, width]) {
+          const across = Math.abs(step) === 1
+          if (across ? bottom - top > 2 : right - left > 2) continue
+          for (let i = 1; i <= 4; i++) {
+            const cell = k + step * i,
+              x = cell % width,
+              y = Math.floor(cell / width)
+            const tile = tiles[y]?.[x]
+            if (!tile || !terrain[tile]?.track || Math.abs(x - (k % width)) > i) break
+            // Stop at the first wide plaza. Past the narrow ramp this
+            // can be the only flat site large enough for a war factory.
+            if (
+              i > 2 &&
+              !b.bridges[cell] &&
+              [-3, 3].every((n) => {
+                const cx = across ? x : x + n,
+                  cy = across ? y + n : y
+                const side = tiles[cy]?.[cx]
+                return side && terrain[side]?.track && levels?.[cy]?.[cx] === levels?.[y]?.[x]
+              })
+            )
+              break
+            this.bridgeLanes.add(cell)
+          }
+        }
+      }
+    }
     this.terrain = Object.freeze({
       terrain,
       map: {
@@ -94,6 +148,32 @@ export class Roads {
     return findPath(this.terrain, r, to, this.b.units[r.type]!.movement, blocked, range * CELL)
   }
 
+  // Keep a through lane from each factory ramp to a nearby crossing.
+  // Cache only while the actual foundations and broken spans agree.
+  driveway(from: Point) {
+    const area = this.zones('track').at
+    const key = from.y * this.b.width + from.x
+    const known = this.routes.get(key)
+    if (known) return known
+    const lane: number[] = []
+    this.routes.set(key, lane)
+    const id = area(from)
+    if (!id) return lane
+    let nearest: Point | undefined,
+      best = 28 ** 2
+    for (const p of this.decks) {
+      const gap = (p.x - from.x) ** 2 + (p.y - from.y) ** 2
+      if (gap < best && area(p) === id) {
+        best = gap
+        nearest = p
+      }
+    }
+    if (!nearest) return lane
+    const path = findPath(this.terrain, from, nearest, 'track', this.vehicleObstacles())
+    if (path && path.length <= 36) for (const p of path) lane.push(p.y * this.b.width + p.x)
+    return lane
+  }
+
   // Only relabel the map when the set of known foundations or missing
   // bridge cells changes. Unit positions, ore and fog are not obstacles.
   zones(movement: string) {
@@ -102,6 +182,7 @@ export class Roads {
       if (fixed.size !== this.previous.size || !this.same(fixed)) {
         this.previous = new Set(fixed)
         this.areas.clear()
+        this.routes.clear()
       }
       this.checked = true
     }

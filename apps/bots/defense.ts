@@ -46,6 +46,103 @@ export function staffBunker(f: Front) {
   return false
 }
 
+// The seat can inspect its own passengers. Count each soldier only once,
+// including those still walking to the vehicle after a save or a failed load.
+export function fortresses(f: Front, tryEntry: TryEntry, rescue: boolean) {
+  // The Legionnaire takes longer to train. Start him while the vehicle
+  // is still being assembled, without reserving the infantry lane twice.
+  if (
+    !rescue &&
+    f.h.queues.vehicle[0]?.type === 'bfrt' &&
+    f.choices.includes('cleg') &&
+    f.h.credits >= f.units.cleg!.cost + 450 &&
+    !f.threats.some((r) => distance(r, f.home) <= 14 ** 2) &&
+    !f.my.some((r) => r.type === 'cleg' && f.near(r))
+  )
+    f.plan('cleg')
+  for (const host of f.armor) {
+    if (host.type !== 'bfrt' || f.assigned.has(host.id)) continue
+    const state = host.own!.status
+    const aboard = state?.crew ?? []
+    const order = host.own!.order
+    if (order.kind === 'attack' && aboard.some((u) => u.type === 'e1')) {
+      const target = f.enemies.find((r) => r.id === order.target)
+      if (!target || !building(f.products[target.type]!) || host.combat?.moving) continue
+      const box = f.products[target.type]!
+      const edge = nearest(host, target, box)
+      // Close the last few cells on a passive building. Keep shooting
+      // instead if closing would enter a battery or a blocked approach.
+      if (distance(host, edge) <= 5 ** 2 || distance(host, edge) > 9 ** 2 || f.armed(target)) continue
+      const clear = f.shortRoute(host, 10),
+        unsafe = groundFire(f)
+      const at = [...ring(target, box.width, box.height, 4)]
+        .filter(
+          (p) =>
+            distance(p, nearest(p, target, box)) <= 25 &&
+            clear(p) &&
+            !unsafe(p) &&
+            !f.blocked().has(p.y * f.b.width + p.x),
+        )
+        .sort((a, b) => distance(a, host) - distance(b, host))[0]
+      if (at) f.move(host, at)
+      continue
+    }
+    let room = f.products[host.type]!.occupants - (state?.used ?? host.combat?.passengers ?? 0)
+    if (room <= 0 || host.combat?.moving || host.hp * 3 <= host.maxHp) continue
+    const missing = ['ggi', 'ggi', 'e1', 'e1', 'cleg']
+    const count = (type: string) => {
+      const i = missing.indexOf(type)
+      if (i >= 0) missing.splice(i, 1)
+    }
+    for (const passenger of aboard) count(passenger.type)
+    let boarding = false
+    for (const r of f.force) {
+      const mission = r.own!.status?.mission
+      if (mission?.kind !== 'enter' || mission.target !== host.id) continue
+      count(r.type)
+      room -= f.products[r.type]!.size
+      f.assigned.add(r.id)
+      boarding = true
+    }
+    const local = f.near(host) && !rescue && !f.threats.some((r) => distance(r, host) <= 12 ** 2)
+    const pool = f.force.filter(
+      (r) =>
+        missing.includes(r.type) &&
+        !f.assigned.has(r.id) &&
+        !r.own!.controllers &&
+        !r.own!.status?.mission &&
+        distance(r, host) <= (local ? 18 : 10) ** 2 &&
+        (r.type === 'cleg' || f.connected('foot', r, host)),
+    )
+    for (const type of missing) {
+      if (room <= 0) break
+      const r = pool
+        .filter((u) => u.type === type && !f.assigned.has(u.id))
+        .sort((a, b) => distance(a, host) - distance(b, host))[0]
+      if (r) {
+        if (r.combat?.deployed) {
+          if (!local) continue
+          f.issue(r, 'order:deploy', { deployed: false })
+        } else if (tryEntry(r)) f.issue(r, 'order:enter', { target: host.id })
+        else continue
+        room--
+        boarding = true
+      } else if (local) {
+        const incoming = f.h.queues.infantry[0]
+        if (incoming?.type === type && !incoming.paused && !incoming.stuck) boarding = true
+        else if (f.choices.includes(type) && f.h.credits >= f.units[type]!.cost + 450) {
+          f.plan(type)
+          if (f.queue.get('infantry') === type) boarding = true
+        }
+      }
+    }
+    if (boarding && (local || !f.threats.length)) {
+      f.assigned.add(host.id)
+      if (order.kind === 'move') f.issue(host, 'order:stop')
+    }
+  }
+}
+
 // A passenger is absent from the unit list once aboard. Reserve the space
 // for units still walking to the door, including orders from the last tick.
 export function loadCrews(f: Front, tryEntry: TryEntry) {
@@ -67,6 +164,7 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
     .filter(
       (r) =>
         (r.own || (!r.owner && tag(r.type, 'garrison'))) &&
+        r.type !== 'bfrt' &&
         products[r.type]!.occupants &&
         ready(r) &&
         r.hp * 3 > r.maxHp &&
@@ -453,7 +551,13 @@ export function garrison(f: Front) {
       f.armed(e),
   )
   const stations = [...ring(yard, box.width, box.height, 4)]
-    .filter((p) => distance(p, approach) < distance(home, approach) && f.connected('foot', home, p))
+    .filter(
+      (p) =>
+        !f.roads.bridgeLanes.has(p.y * f.b.width + p.x) &&
+        !f.driveways().has(p.y * f.b.width + p.x) &&
+        distance(p, approach) < distance(home, approach) &&
+        f.connected('foot', home, p),
+    )
     .sort((a, b) => distance(a, approach) - distance(b, approach))
   for (const r of f.force) {
     if (
@@ -504,7 +608,12 @@ export function garrison(f: Front) {
       }
       // A guard already on the line owns its cell. Filtering occupied
       // stations before this test would send it to a new post every turn.
-      if (stations.some((p) => distance(p, r) <= 2) || (f.threats.length && !r.own!.status?.mission)) {
+      const inLane =
+        f.driveways().has(r.y * f.b.width + r.x) || f.roads.bridgeLanes.has(r.y * f.b.width + r.x)
+      if (
+        (!inLane && stations.some((p) => distance(p, r) <= 2)) ||
+        (f.threats.length && !r.own!.status?.mission)
+      ) {
         f.issue(r, 'order:deploy', { deployed: true })
         continue
       }
@@ -522,7 +631,7 @@ export function garrison(f: Front) {
       ) {
         f.blocked().add(at.y * f.b.width + at.x)
         f.move(r, at)
-      } else f.issue(r, 'order:deploy', { deployed: true })
+      } else if (!inLane) f.issue(r, 'order:deploy', { deployed: true })
       continue
     }
     assigned.add(r.id)
@@ -657,7 +766,12 @@ export function holdLine(f: Front, r: Row) {
   for (let n = 0; n <= 3; n++)
     for (const at of ring(aim, 1, 1, n)) {
       const key = at.y * f.b.width + at.x
-      if (!f.connected(units[r.type]!.movement, r, at) || f.blocked().has(key) || (local && !local(at)))
+      if (
+        !f.connected(units[r.type]!.movement, r, at) ||
+        f.blocked().has(key) ||
+        f.roads.bridgeLanes.has(key) ||
+        (local && !local(at))
+      )
         continue
       f.blocked().add(key)
       f.move(r, at, !f.contested)

@@ -9,7 +9,7 @@ import {
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { canFire } from './defense.js'
-import { distance, groundReach, type Front } from './front.js'
+import { distance, elevation, groundReach, localAreas, type Front } from './front.js'
 import type { Briefing } from '../bot.js'
 
 type Muster = Point & { readyAt: number }
@@ -43,37 +43,62 @@ function chooseLanding(f: Front, origin: Point, group: Row[], targets: Row[]) {
     const nearby = guards.filter(({ r }) => distance(r, victim) < 32 ** 2)
     const importance = value(f, victim) + (1 - victim.hp / victim.maxHp) * 12
     if (best && best.score >= importance) continue
-    for (const p of ring(victim, d.width, d.height, 4)) {
-      if (distance(origin, p) < 8 ** 2) continue
-      let score = importance
-      for (const { r, d: box, range } of nearby) {
-        if (distance(p, nearest(p, r, box)) > (range + 4) ** 2) continue
-        let exposed = 0
-        for (const u of group) {
-          const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
-          if (distance(q, nearest(q, r, box)) <= range ** 2) exposed++
+    // Two adjacent grass tiles may belong to different cliff levels.
+    // Require one connected landing with a short way to the target's
+    // perimeter. Allow one layer of protective walls around the building.
+    let area: ReturnType<typeof localAreas> | undefined
+    const fronts = new Set<number>()
+    const level = elevation(f.b, victim)
+    const fixed = f.roads.vehicleObstacles()
+    search: for (const radius of [4, 3, 5, 6, 2, 7])
+      for (const p of ring(victim, d.width, d.height, radius)) {
+        if (distance(origin, p) < 8 ** 2) continue
+        if (Math.abs(elevation(f.b, p) - level) > 1) continue
+        // A distant landing loses the first volley and can leave the
+        // formation exposed while it drives back into weapon range.
+        let score = importance - Math.max(0, radius - 4) * 16
+        if (best && score <= best.score) continue
+        for (const { r, d: box, range } of nearby) {
+          if (distance(p, nearest(p, r, box)) > (range + 4) ** 2) continue
+          let exposed = 0
+          for (const u of group) {
+            const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
+            if (distance(q, nearest(q, r, box)) <= range ** 2) exposed++
+          }
+          score -= (12 + (26 * exposed) / group.length) * (box.group === 'infantry' ? 0.45 : 1)
         }
-        score -= (12 + (26 * exposed) / group.length) * (box.group === 'infantry' ? 0.45 : 1)
+        if (best && score <= best.score) continue
+        if (!area) {
+          area = localAreas(f.b, f.center(victim), 'track', 13, (x, y) => fixed.has(y * f.b.width + x))
+          for (const n of [1, 2])
+            for (const edge of ring(victim, d.width, d.height, n)) {
+              const id = area(edge)
+              if (id && Math.abs(elevation(f.b, edge) - level) <= 1) fronts.add(id)
+            }
+        }
+        const landing = area(p)
+        if (!fronts.has(landing)) continue
+        if (
+          !group.every((u) => {
+            const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
+            const key = q.y * f.b.width + q.x,
+              tile = f.b.tiles[q.y]?.[q.x]
+            return (
+              tile &&
+              !f.roads.bridgeLanes.has(key) &&
+              area!(q) === landing &&
+              Math.abs(elevation(f.b, q) - level) <= 1 &&
+              f.b.terrain[tile]![f.units[u.type]!.movement] &&
+              !busy.has(key) &&
+              f.visible(q) &&
+              !f.h.hazards?.some((h) => h.until > f.tick && distance(q, h.at) <= (h.range + 1) ** 2)
+            )
+          })
+        )
+          continue
+        best = { at: p, victim, score }
+        if (best.score === importance) break search
       }
-      if (best && score <= best.score) continue
-      if (
-        !group.every((u) => {
-          const q = { x: p.x + u.x - origin.x, y: p.y + u.y - origin.y }
-          const key = q.y * f.b.width + q.x,
-            tile = f.b.tiles[q.y]?.[q.x]
-          return (
-            tile &&
-            f.b.terrain[tile]![f.units[u.type]!.movement] &&
-            !busy.has(key) &&
-            f.visible(q) &&
-            (!f.b.bridgeStrength || (f.h.bridgeDamage[key] ?? 0) < f.b.bridgeStrength) &&
-            !f.h.hazards?.some((h) => h.until > f.tick && distance(q, h.at) <= (h.range + 1) ** 2)
-          )
-        })
-      )
-        continue
-      best = { at: p, victim, score }
-    }
   }
   return best
 }
@@ -226,13 +251,16 @@ export class StrikeGroup {
   }
   step(f: Front, wave: Set<number>, rescue: boolean) {
     this.follow(f)
+    // A well-funded factory can fill a whole 3x3, but a fresh column
+    // needs time to train and park before the charge is ready.
+    const assemble = f.h.credits >= 10000 ? 3600 : 2400
     const caster = f.my.find((r) => {
       const d = f.products[r.type]!
       return (
         d.special === 'teleport' &&
         f.ready(r) &&
         !r.own?.status?.abilityPaused &&
-        (r.own?.status?.charge ?? 0) >= d.charge - 2400
+        (r.own?.status?.charge ?? 0) >= d.charge - assemble
       )
     })
     if (

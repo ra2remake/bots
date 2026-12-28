@@ -367,10 +367,13 @@ export class Recon {
       // entry side. The route check below still tests actual weapon ranges.
       const factory = f.profile[site.type]!.factory
       const entry = factory ? site.approach : site
+      // A rear factory can share a small plateau with a rival. Use the
+      // actual approach hazard test instead of vetoing it for a distant gun.
+      const local = factory && !target?.owner && distance(home, entry) <= 12 ** 2
       const danger = enemies.some(
         (r) =>
           f.armed(r) &&
-          distance(entry, r) < (factory && tag(r.type, 'scout') ? 6 : 11) ** 2 &&
+          distance(entry, r) < (local || (factory && tag(r.type, 'scout')) ? 6 : 11) ** 2 &&
           r !== target,
       )
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
@@ -391,10 +394,13 @@ export class Recon {
       }
       available.push(site)
     }
-    const priorityOf = (s: Site) => s.score - (contacts.get(s.key)?.owner && strategic(s) ? 18 : 0)
-    available.sort((a, b) => priorityOf(a) - priorityOf(b))
     const nearbyFactory = (s: Site) =>
       f.profile[s.type]!.factory && !contacts.get(s.key)?.owner && distance(home, s.approach) <= 25 ** 2
+    const priorityOf = (s: Site) =>
+      s.score -
+      (contacts.get(s.key)?.owner && strategic(s) ? 18 : 0) -
+      (!oil && !f.has('factory') && nearbyFactory(s) && distance(home, s.approach) <= 12 ** 2 ? 32 : 0)
+    available.sort((a, b) => priorityOf(a) - priorityOf(b))
     if (!reserve && !oil && !repair && !available.some(nearbyFactory)) this.rush(f)
     const engineers = my.filter((r) => tag(r.type, 'engineer'))
     // Reserve one nearby site per allied engineer on approach. Allied
