@@ -816,15 +816,18 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
       return false
     if (id === d.demolition && building(products[victim.type]!))
       return !victim.combat?.c4 && !target.tags.has('c4-proof')
-    // Planting a charge on a vehicle can bring the deck down under the
-    // commando. Keep sidearms, mind control and ships below the span eligible.
+    // A charge can bring the span down under the commando. At the end
+    // of a bridge the nearest planting cell can still be on the bank.
     if (
       id === d.demolition &&
       products[victim.type]!.group === 'vehicle' &&
       !victim.under &&
       b.bridges[victim.y * b.width + victim.x]
-    )
-      return false
+    ) {
+      const x = victim.x + Math.sign(r.x - victim.x)
+      const y = victim.y + Math.sign(r.y - victim.y)
+      if (b.bridges[y * b.width + x]) return false
+    }
     if (!(air ? meta.air : meta.ground) || !gun.verses[v.armor]) return false
     if (air && !airReach(b, r, victim, gun.range)) return false
     if (unsafe) {
