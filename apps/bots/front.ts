@@ -69,6 +69,16 @@ export function validMatchup(
     return false
   const aboard = r.own?.status?.firstPassenger
   const vehicle = b.products[type]!
+  // Fallback targeting also uses this check. Once a Legionnaire
+  // starts erasing a victim, other weapons have no legal shot.
+  if (target.combat?.erasing) {
+    const mode = aboard ? b.products[aboard]!.passengerMode : undefined
+    const passenger = mode !== undefined && vehicle.passengerWeapons[mode]
+    const guns = passenger
+      ? [passenger]
+      : [...b.units[type]!.weapons, vehicle.secondary, vehicle.alternate]
+    if (!guns.some((id) => b.weapons[id]?.effect === 'erase')) return false
+  }
   const air =
     target.combat?.landing ||
     target.combat?.lifted ||
@@ -120,7 +130,17 @@ export function airReach(b: Briefing, r: Row, target: Row, range: number) {
   )
     return false
   const height = (u: Row) => (u.combat?.missile?.lift ?? u.combat?.altitude ?? 0) + 104 * elevation(b, u)
-  return 100 * Math.abs(height(r) - height(target)) <= range
+  const vertical = 100 * (height(target) - height(r))
+  // A rocket will be gone before a ground unit can chase it. Include
+  // its horizontal offset and altitude when checking the firing sphere.
+  if (missile)
+    return (
+      ((target.x + (missile.dx ?? 0) - r.x) * CELL) ** 2 +
+        ((target.y + (missile.dy ?? 0) - r.y) * CELL) ** 2 +
+        vertical ** 2 <=
+      range ** 2
+    )
+  return Math.abs(vertical) <= range
 }
 // The door can be several cells inside a ramp. Count through the
 // foundation to reserve the first exterior tile, including modded exits.
@@ -223,11 +243,16 @@ function profiles(b: Briefing) {
       const tags = new Set(unit.tags)
       for (const key of tags) (typesByTag[key] ??= new Set()).add(id)
       const d = b.products[id]
-      let range = 0
+      let range = 0,
+        airRange = 0
       if (d)
         for (const gun of [...unit.weapons, d.secondary, d.alternate])
           if (gun && b.weapons[gun]?.ground && b.guns[gun])
             range = Math.max(range, b.guns[gun]!.range / CELL)
+      if (d)
+        for (const gun of [...unit.weapons, ...d.antiAir, d.secondary, d.alternate])
+          if (gun && b.weapons[gun]?.air && b.guns[gun])
+            airRange = Math.max(airRange, b.guns[gun]!.range / CELL)
       const value =
         d && d.power >= 1000
           ? 6
@@ -245,6 +270,7 @@ function profiles(b: Briefing) {
         {
           tags,
           range,
+          airRange,
           guns: d ? [...unit.weapons, ...d.antiAir, d.secondary] : unit.weapons,
           value,
           // The economic priority of a building is fixed by its rules.
@@ -493,6 +519,24 @@ export function front(
     if (hit && !behindLines(hit)) attackers.set(source, hit)
   }
   const atRisk = (r: Row) => assets.some((a) => distance(a, r) < 9 ** 2)
+  // A gun covering the exit can kill every new escort before it turns.
+  // Counter only a known, fixed battery actually firing into the port.
+  const portGun = attackers.size
+    ? armedEnemies.find((e) => {
+        const dock = attackers.get(e.id)
+        return (
+          dock &&
+          products[dock.type]!.producers.includes('naval') &&
+          products[e.type]!.group === 'defense' &&
+          !my.some(
+            (r) =>
+              products[r.type]!.group === 'defense' &&
+              !r.combat?.construction?.reverse &&
+              distance(center(r), center(e)) <= profile[r.type]!.range ** 2,
+          )
+        )
+      })
+    : undefined
   // When two bases face each other across a short approach, both can be
   // inside the old alert radius. Leave the far half to an organised wave.
   // A point-blank start has no safe rear area, so fight there immediately.
@@ -540,6 +584,42 @@ export function front(
       tag(r.type, 'artillery') &&
       (attackers.has(r.id) || assets.some((a) => distance(a, r) <= 33 ** 2)),
   )
+  // A second player can cross behind an engaged front line. Look
+  // only at bridges with a visible incursion, and guard our own end.
+  const crossing = roads.bridgeLanes.size
+    ? threats.find(
+        (r) =>
+          !r.under &&
+          units[r.type]!.movement !== 'air' &&
+          !products[r.type]!.marine &&
+          distance(r, home) <= 16 ** 2 &&
+          roads.bridgeLanes.has(r.y * b.width + r.x) &&
+          connected('foot', home, r),
+      )
+    : undefined
+  let bridgeHead: Point | undefined
+  if (crossing) {
+    bridgeHead = { x: crossing.x, y: crossing.y }
+    for (const k of roads.bridgeLanes) {
+      const p = { x: k % b.width, y: Math.floor(k / b.width) }
+      if (
+        distance(p, crossing) <= 8 ** 2 &&
+        distance(p, home) < distance(bridgeHead, home) &&
+        connected('foot', p, crossing)
+      )
+        bridgeHead = p
+    }
+    const gate = bridgeHead
+    if (
+      my.some(
+        (r) =>
+          products[r.type]!.group === 'defense' &&
+          ready(r) &&
+          distance(center(r), gate) <= (tag(r.type, 'open') ? 6 : profile[r.type]!.range) ** 2,
+      )
+    )
+      bridgeHead = undefined
+  }
   const combatant = (r: Row) => profile[r.type]!.combatant && armed(r)
   const force = my.filter((r) => combatant(r) && ready(r))
   const armor = force.filter(
@@ -723,6 +803,9 @@ export function front(
     threats,
     attackers,
     siegeFleet,
+    portGun,
+    bridgeHead,
+    airPost: undefined as Point | undefined,
     force,
     armor,
     land,

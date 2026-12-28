@@ -363,7 +363,24 @@ export class StrikeGroup {
     const job = f.h.queues.vehicle[0]
     const lastTank = job && f.tag(job.type, 'tank') && job.work >= f.products[job.type]!.time * 450
     const full = rows.length >= cap || (rows.length === cap - 1 && lastTank)
-    const goal = Math.min(cap, waited >= 1950 ? 7 : waited >= (full ? 1350 : 750) ? 8 : 9)
+    // A reserve can join late after covering an air raid. Give the
+    // last rank a short grace period only when it is already on its
+    // way into the square, never for a blocked or distant column.
+    const closing =
+      waited < 2400 &&
+      rows.length >= cap &&
+      arrived.length >= cap - 2 &&
+      rows.filter((r) => {
+        if (arrived.includes(r)) return true
+        const order = r.own!.order
+        return (
+          order.kind === 'move' &&
+          !r.own!.status?.pathBlocked &&
+          inside(order.destination, at, range) &&
+          distance(r, at) <= 12 ** 2
+        )
+      }).length >= cap
+    const goal = closing ? cap : Math.min(cap, waited >= 1950 ? 7 : waited >= (full ? 1350 : 750) ? 8 : 9)
     if (caster.own!.status?.charge === charge && ready && arrived.length >= goal) {
       const drop = chooseLanding(f, at, arrived, targets)
       if (drop) {

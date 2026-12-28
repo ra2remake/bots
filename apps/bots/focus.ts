@@ -1,5 +1,5 @@
-import { CELL, nearest } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { building, CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { canFire } from './defense.js'
 
@@ -8,6 +8,164 @@ const advanced = new Set(['sref', 'tele', 'ttnk', 'mgtk', 'apoc', 'mind', 'bfrt'
 const heroes = new Set(['tany', 'boris', 'yuripr'])
 const antiInfantry = new Set(['ytnk', 'htk', 'flakt', 'snipe', 'virus'])
 const antiArmor = new Set(['shk', 'brute', 'tnkd'])
+
+// A surviving production building can repair faster than one turret
+// can damage it. Move a few spare guards into firing range, retaining
+// a home guard. Do not turn this into a charge across a defended pass.
+function reinforceGuards(f: Front, target: Row) {
+  if (f.airPost || f.beyondLine(target)) return
+  const box = f.products[target.type]!
+  const gap = (p: Point) => distance(p, nearest(p, target, box))
+  const contacts = f.threats.filter(
+    (e) =>
+      !f.products[e.type]!.marine &&
+      f.units[e.type]!.movement !== 'air' &&
+      (f.intruder(e) || f.profile[e.type]!.range || e.combat?.passengers) &&
+      (gap(e) < 10 ** 2 || distance(e, f.home) <= 11 ** 2),
+  )
+  if (contacts.length > 1 || contacts.some((e) => !e.combat?.deployed || f.intruder(e))) return
+  const guards = f.force.filter(
+    (r) =>
+      f.near(r) &&
+      !r.own!.status?.mission &&
+      (f.tag(r.type, 'basic') || f.tag(r.type, 'sentry')) &&
+      f.products[r.type]!.alternate,
+  )
+  let room = Math.min(3, guards.length - 2)
+  for (const r of guards.sort((a, b) => gap(a) - gap(b))) {
+    if (room <= 0) break
+    const order = r.own!.order
+    const reach = f.profile[r.type]!.range
+    if (gap(r) <= reach ** 2 && canFire(f, r, target)) {
+      if (!r.combat?.deployed && !f.assigned.has(r.id) && f.idle(r))
+        f.issue(r, 'order:deploy', { deployed: true })
+      room--
+      continue
+    }
+    if (f.assigned.has(r.id) || r.own!.status?.pathBlocked) continue
+    if (order.kind === 'move' && gap(order.destination) <= reach ** 2) {
+      f.assigned.add(r.id)
+      f.blocked().add(order.destination.y * f.b.width + order.destination.x)
+      room--
+      continue
+    }
+    if (!f.idle(r) || gap(r) > (reach + 6) ** 2 || !canFire(f, r, target)) continue
+    const reachable = f.shortRoute(r)
+    const at = [...ring(target, box.width, box.height, Math.max(1, Math.floor(reach) - 1))]
+      .filter((p) => {
+        const k = p.y * f.b.width + p.x
+        return (
+          gap(p) <= reach ** 2 &&
+          distance(p, r) <= 6 ** 2 &&
+          reachable(p) &&
+          !f.driveways().has(k) &&
+          !f.roads.bridgeLanes.has(k) &&
+          !f.blocked().has(k)
+        )
+      })
+      .sort((a, b) => distance(a, r) - distance(b, r))[0]
+    if (!at) continue
+    f.blocked().add(at.y * f.b.width + at.x)
+    f.move(r, at)
+    room--
+  }
+}
+
+// Automatic guard acquisition ignores passive buildings. Explicitly
+// finish a foothold inside our guns after the mobile threats are gone.
+export function clearBuildings(f: Front) {
+  const targets = f.enemies.filter(
+    (e) =>
+      e.owner &&
+      f.profile[e.type]!.priority &&
+      !e.combat?.shield &&
+      !e.combat?.c4 &&
+      !e.combat?.construction?.reverse &&
+      (!f.armed(e) || (!f.profile[e.type]!.range && !e.combat?.passengers)),
+  )
+  if (!targets.length) return
+  const protectedSites = new Set<number>()
+  for (const r of f.my) {
+    const m = r.own!.status?.mission
+    if (m?.kind === 'enter' && f.intruder(r)) protectedSites.add(m.target)
+  }
+  const priority = (r: Row) => f.profile[r.type]!.priority
+  targets.sort((a, b) => priority(b) - priority(a) || a.hp - b.hp)
+  const local = targets.filter((e) => !protectedSites.has(e.id) && distance(f.home, e) < 18 ** 2)
+  if (local.length) {
+    // Concentrate on the same building as our battery, including
+    // while a second, slightly more valuable one is being repaired.
+    const guns = f.my.filter(
+      (r) => f.products[r.type]!.group === 'defense' && f.profile[r.type]!.range && f.ready(r),
+    )
+    const joint =
+      local.find(
+        (e) =>
+          f.tag(e.type, 'yard') ||
+          guns.some((r) => {
+            const from = f.center(r)
+            return (
+              distance(from, nearest(from, e, f.products[e.type]!)) <= f.profile[r.type]!.range ** 2 &&
+              canFire(f, r, e)
+            )
+          }),
+      ) ?? local[0]!
+    targets.splice(targets.indexOf(joint), 1)
+    targets.unshift(joint)
+    reinforceGuards(f, joint)
+  }
+  for (const r of f.my) {
+    const d = f.products[r.type]!,
+      state = r.own!
+    const fixed = building(d)
+    if (
+      f.assigned.has(r.id) ||
+      !f.ready(r) ||
+      state.fireAt != null ||
+      state.status?.mission ||
+      r.combat?.moving ||
+      !f.armed(r) ||
+      (fixed
+        ? d.group !== 'defense' || (d.power < 0 && f.h.low)
+        : !f.near(r) ||
+          (d.group !== 'infantry' && d.group !== 'vehicle') ||
+          (!r.combat?.deployed && d.alternate && (f.tag(r.type, 'sentry') || f.tag(r.type, 'basic'))) ||
+          f.units[r.type]!.movement === 'air' ||
+          f.tag(r.type, 'miner') ||
+          f.tag(r.type, 'suicide') ||
+          f.tag(r.type, 'desolator') ||
+          f.tag(r.type, 'tether'))
+    )
+      continue
+    const order = state.order
+    if (order.kind !== 'idle' && (order.kind !== 'attack' || !targets.some((e) => e.id === order.target)))
+      continue
+    const range =
+      r.combat?.deployed && d.alternate ? f.b.guns[d.alternate]!.range / CELL : f.profile[r.type]!.range
+    if (!range) continue
+    const from = fixed ? f.center(r) : r
+    const reachable = (e: Row) =>
+      distance(from, nearest(from, e, f.products[e.type]!)) <= range ** 2 && canFire(f, r, e)
+    const best = targets.find((e) => !protectedSites.has(e.id) && reachable(e))
+    if (!best) continue
+    // Keep guard acquisition active as troops are about to enter
+    // range. An explicit order against a runner would follow it away.
+    const danger = f.threats.some(
+      (e) =>
+        !targets.includes(e) &&
+        distance(from, nearest(from, e, f.products[e.type]!)) <=
+          (range + (building(f.products[e.type]!) || e.combat?.deployed ? 0 : 1.5)) ** 2 &&
+        canFire(f, r, e),
+    )
+    if (danger) {
+      if (order.kind === 'attack') f.issue(r, 'order:stop')
+      continue
+    }
+    if (order.kind !== 'attack' || order.target !== best.id)
+      f.issue(r, 'order:attack', { target: best.id })
+    else f.assigned.add(r.id)
+  }
+}
 
 function priority(f: Front, r: Row) {
   const type = r.type

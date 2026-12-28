@@ -1,8 +1,9 @@
 import { site, seaway, coastPriority, fortify } from './construction.js'
-import { type Row } from '@ra2remake/engine/modules/tactics/api.js'
+import { nearest, stageDelay, type Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { abundantOre, economy, recycle } from './economy.js'
 import { airDefenses, counterBattery } from './siege.js'
+import { mobileAA } from './perimeter.js'
 export { economy } from './economy.js'
 
 export type Requests = { infantry?: string; vehicle?: string }
@@ -157,7 +158,8 @@ export function produce(
     soviet = h.faction === 'soviet',
     yuri = h.faction === 'yuri'
   const rich = stock >= 5500
-  const air = airStrength > 0
+  const post = f.airPost
+  const air = airStrength > 0 || !!post
   const bombardment = !!f.siegeFleet.length || f.enemies.some((r) => r.combat?.missile)
   const danger = threats.length > 0
   const rush = threats.filter((r) => products[r.type]!.group === 'infantry').length
@@ -299,7 +301,9 @@ export function produce(
     stock > 1300 || (!land && stock > 600) || (soviet && rush >= 3 && workers >= 2 && stock > 800)
   const basic = find('infantry', 'basic'),
     barracks = find('structure', 'barracks')
-  const screen = find('vehicle', 'antiair'),
+  // A captured Soviet factory can supply a longer-ranged, splash
+  // damage screen even when the native IFV is available.
+  const screen = post && choices.includes('htk') ? 'htk' : find('vehicle', 'antiair'),
     tank = find('vehicle', 'tank'),
     siege = find('vehicle', 'artillery')
   const bunker = choices.find((id) => products[id]!.group === 'defense' && tag(id, 'open'))
@@ -349,13 +353,39 @@ export function produce(
     if (drop.length >= 3 && !guards.some((u) => f.armed(u) && drop.some((r) => distance(u, r) <= 5 ** 2)))
       plan(cheap)
   }
-  const airCover = my.filter(
-    (r) => products[r.type]!.group === 'defense' && tag(r.type, 'antiair'),
-  ).length
+  const batteries = my.filter((r) => products[r.type]!.group === 'defense' && tag(r.type, 'antiair'))
+  const airCover = batteries.length
   const heavy = airStrength >= 4
   const coverage = Math.min(4, Math.max(bombardment ? 2 : 0, Math.ceil(airStrength / 3)))
-  const needAA = airCover < coverage
+  const exposed =
+    post &&
+    airCover < 5 &&
+    batteries.filter(
+      (r) =>
+        !r.combat?.construction?.reverse &&
+        distance(f.center(r), post) <= (f.profile[r.type]!.airRange - 2) ** 2,
+    ).length < (heavy ? 3 : 2)
+  const needAA = airCover < coverage || exposed
+  if (f.bridgeHead && !post && guards.length < 4 && cheap && income && stock >= 300 && !needPower(cheap))
+    plan(cheap)
+  if (post && income && stock >= 150) {
+    if (needAA && !needPower(aa)) plan(aa)
+    const local = my.filter((r) => distance(r, post) <= 22 ** 2)
+    if (factories && local.filter((r) => mobileAA(f, r)).length < (heavy ? 3 : 2)) plan(screen)
+    if (
+      local.filter((r) => products[r.type]!.group === 'infantry' && tag(r.type, 'antiair')).length <
+      (heavy ? 5 : 3)
+    )
+      plan(find('infantry', 'antiair'))
+  }
   const prism = find('defense', 'prism')
+  if (f.portGun && income && stock >= 450 && !h.queues.defense.length && !f.queue.has('defense')) {
+    const shore = prism ?? find('defense', 'tesla')
+    if (shore && !needPower(shore)) {
+      const at = site(f, shore, true)
+      if (at && distance(at, f.center(f.portGun)) <= f.profile[shore]!.range ** 2) plan(shore)
+    }
+  }
   const wantPrism =
     (!deferEmplacements || (isolated && rich && !numbers(prism))) &&
     prism &&
@@ -411,12 +441,31 @@ export function produce(
     if (!next && rich) {
       // Scale production while there is cash to sustain it. Extra factories
       // accelerate one shared queue. Alternate them with sources of income.
-      const barracksCount = my.filter((r) => f.provides(r.type, 'barracks')).length
+      const barracksCount = my.filter(
+        (r) => products[r.type]!.producers.includes('infantry') && !r.combat?.construction?.reverse,
+      ).length
       const goal = stock > 12000 ? 8 : 5
       if (fields && !oil && workers < Math.min(goal, factories + 3, 6)) next = refinery
       if (!next && factories < goal && (land || yuri || factories < 2)) next = factory
       if (!next && !count('depot') && allies) next = find('structure', 'depot')
-      if (!next && barracksCount < (land ? 3 : 2)) next = barracks
+      // Compare the actual integer delays. A new barracks can discount
+      // training time without saving even one tick per progress step.
+      const trainee = h.queues.infantry[0]
+      const timing = trainee && products[trainee.type]!.factoryTiming
+      const factor = f.b.multipleFactory
+      const accelerate =
+        trainee &&
+        !trainee.paused &&
+        !trainee.stuck &&
+        (workers >= 2 || oil) &&
+        (tech || tick >= 15000) &&
+        !h.low &&
+        factor < 100 &&
+        (!timing ||
+          stageDelay(timing, 100, barracksCount + 1, factor) <
+            stageDelay(timing, 100, barracksCount, factor))
+      if (!next && !tech) next = find('structure', radar ? 'tech' : 'radar')
+      if (!next && accelerate && barracksCount < (land ? 3 : 2)) next = barracks
       if (!next && allies && h.pads < 12) next = find('structure', 'radar')
       if (!next && spare < 250) next = power
       if (!next && land && factories < 15 && h.queues.vehicle.length) next = factory
@@ -430,7 +479,7 @@ export function produce(
         dockReady(naval)
       )
         next = naval
-      if (!next && barracksCount < 5 && h.queues.infantry.length) next = barracks
+      if (!next && accelerate && barracksCount < 5) next = barracks
     }
     const demand =
       (needAA ? aa : undefined) ??
@@ -601,6 +650,7 @@ export function produce(
     fortify(f, earlyYard)
   if (stock < 150 && !danger) return
   const troops = count('basic')
+  if (allies && yr && land && rush >= 3 && troops < 2 && count('sentry') >= 2 && !post) plan(basic)
   // A conscript rush can end a duel. In a multi-front opening it leaves
   // the mine undefended while the first wave is across the map.
   const push = soviet && !yr && close && f.starts.length === 1
@@ -692,10 +742,10 @@ export function produce(
   }
   if (
     navalBase &&
-    (!mobilize || bombardment) &&
+    (!mobilize || bombardment || post) &&
     !h.queues.naval.length &&
     !f.queue.has('naval') &&
-    stock >= (bombardment ? 550 : land ? 950 : 650) &&
+    stock >= (post && income ? 300 : bombardment ? 550 : land ? 950 : 650) &&
     (bombardment || ports.map(f.center).some(seaway(f)))
   ) {
     const water = f.zones('float').at
@@ -708,14 +758,57 @@ export function produce(
       const fleet = hulls.filter((s) => water(s) === water(port))
       return rank - fleet.length * 2 - (fleet.some((s) => tag(s.type, 'artillery')) ? 3 : 0)
     }
-    const dock = ports.filter(f.ready).sort((a, b) => rating(b) - rating(a))[0]
-    if (dock && ports.length > 1 && !dock.own?.status?.primary && !f.assigned.has(dock.id))
-      f.issue(dock, 'order:deploy')
+    const active = ports.filter(f.ready).sort((a, b) => rating(b) - rating(a))[0]
+    if (active && ports.length > 1 && !active.own?.status?.primary && !f.assigned.has(active.id))
+      f.issue(active, 'order:deploy')
+    // A yard unlocks its queue on placement, several decisions before
+    // the opening animation finishes. Size its very first order for
+    // this coast too, without issuing a primary order during construction.
+    const dock = active ?? ports.find((p) => p.combat?.construction && !p.combat.construction.reverse)
     const ships = dock ? hulls.filter((s) => water(s) === water(f.center(dock))) : hulls
     const afloat = (id: string) => ships.filter((s) => s.type === id).length
     const capital = ships.filter((r) => tag(r.type, 'artillery')).length
     const escort = allies ? 'dest' : 'sub'
     const screenSize = Math.min(4, Math.max(2, capital + 1))
+    // Do not keep replacing destroyers in front of the first AA ship.
+    // Count only vessels on the coast this yard can actually defend.
+    const seaAA = choices.find((id) => products[id]!.group === 'naval' && f.profile[id]!.airRange >= 9)
+    const underAttack = post && dock && distance(f.center(dock), post) < 26 ** 2
+    const navalCover = ships.filter((r) => f.profile[r.type]!.airRange >= 9).length
+    // The Aegis cannot fight off a destroyer already shelling the
+    // slipway. A single local escort can cover its launch. Do not
+    // postpone the AA ship for a surface contact in another basin.
+    const exposedPort =
+      dock &&
+      !afloat(escort) &&
+      f.enemies.some(
+        (e) =>
+          products[e.type]!.group === 'naval' &&
+          !tag(e.type, 'artillery') &&
+          f.armed(e) &&
+          water(e) === water(f.center(dock)) &&
+          ((tag(e.type, 'submerged') && distance(dock, e) < 20 ** 2) ||
+            (f.profile[e.type]!.range > 0 &&
+              distance(e, nearest(e, dock, products[dock.type]!)) <=
+                (f.profile[e.type]!.range + 1) ** 2)),
+      )
+    if (exposedPort && choices.includes(escort)) plan(escort)
+    // A single AA ship can handle a returning wing, but two missile
+    // ships can saturate it with simultaneous salvos before a pair
+    // of escorts is ready. Count launchers in reach of this slipway.
+    const salvo =
+      underAttack &&
+      f.siegeFleet.filter(
+        (e) =>
+          tag(e.type, 'manual-fire') &&
+          distance(e, nearest(e, dock, products[dock.type]!)) <= (f.profile[e.type]!.range + 2) ** 2,
+      ).length >= 2
+    if (
+      seaAA &&
+      (underAttack || (air && heavy && ships.length)) &&
+      navalCover < (underAttack && heavy && (afloat(escort) >= 2 || salvo) ? 2 : 1)
+    )
+      plan(seaAA)
     // Get a detector into the water before committing the whole lane
     // to a carrier while hostile submarines are already in production.
     if (
@@ -798,8 +891,11 @@ export function produce(
   )
     plan(tank)
   if (
-    (bombardment && numbers(screen) < 2) ||
-    (air && (allies ? heavy && numbers(screen) < 2 && count('tank') >= 3 : count('antiair') < 4)) ||
+    (bombardment && my.filter((r) => mobileAA(f, r)).length < 2) ||
+    (air &&
+      (allies
+        ? heavy && my.filter((r) => mobileAA(f, r)).length < 2 && count('tank') >= 3
+        : count('antiair') < 4)) ||
     (soviet && (rush >= 4 || mass) && !numbers(screen) && (tick < 10000 || numbers(tank) >= 2))
   )
     plan(screen)

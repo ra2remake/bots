@@ -125,6 +125,15 @@ function defenseAim(f: Front, type: string): Aim {
       )
       .sort((a, b) => distance(home, a) - distance(home, b))[0] ?? objective
   const guards = my.filter((a) => tag(a.type, 'guard') || tag(a.type, 'open'))
+  if (tag(type, 'antiair') && f.airPost) return f.airPost
+  if (f.portGun && (tag(type, 'prism') || tag(type, 'tesla'))) {
+    const gate = center(f.portGun)
+    return { ...gate, gate, range: f.profile[type]!.range }
+  }
+  if (f.bridgeHead && (tag(type, 'guard') || tag(type, 'open')) && type !== 'gtgcan') {
+    const gate = f.bridgeHead
+    return { ...gate, gate, range: tag(type, 'open') ? 6 : f.profile[type]!.range }
+  }
   if (
     tag(type, 'antiair') &&
     (type !== 'yaggun' || enemies.some((r) => units[r.type]!.movement === 'air' && f.armed(r)))

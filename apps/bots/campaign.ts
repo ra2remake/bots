@@ -20,7 +20,8 @@ import {
 import { rallyInfantry, heroes, reactors } from './missions.js'
 import { expedition, recallTransports } from './islands.js'
 import { fleet } from './fleet.js'
-import { focusFire } from './focus.js'
+import { watchAir, coverApproach, type AirPost } from './perimeter.js'
+import { clearBuildings, focusFire } from './focus.js'
 import { airPressure, radiation } from './siege.js'
 import { approachLane, columnAdvance, columnSize, multipleRivals, regroupAtTurn } from './column.js'
 import { clearLane, reopenRoad } from './traffic.js'
@@ -55,6 +56,7 @@ export class Campaign {
   private readonly yr: boolean
   private airUntil = 0
   private airStrength = 0
+  private airPost: AirPost | undefined
   private checkCoast = 0
   private readonly retryPlots = new Map<string, number>()
   private nextWave = 0
@@ -87,6 +89,7 @@ export class Campaign {
       recon: this.recon.save(),
       airUntil: this.airUntil,
       airStrength: this.airStrength,
+      ...(this.airPost && { airPost: { ...this.airPost } }),
       checkCoast: this.checkCoast,
       ...(this.retryPlots.size && { retryPlots: [...this.retryPlots] }),
       nextWave: this.nextWave,
@@ -113,6 +116,16 @@ export class Campaign {
     if (raw.raid !== undefined) this.raid.restore(raw.raid, this.b)
     this.airUntil = integer(raw.airUntil, 'airUntil')
     this.airStrength = integer(raw.airStrength ?? (this.airUntil ? 1 : 0), 'airStrength', 0, 16)
+    const post = raw.airPost
+    this.airPost = undefined
+    if (post !== undefined) {
+      check(record(post), 'INVALID_AIR_POST')
+      this.airPost = {
+        x: integer(post.x, 'x', 0, this.b.width - 1),
+        y: integer(post.y, 'y', 0, this.b.tiles.length - 1),
+        until: integer(post.until, 'until'),
+      }
+    }
     this.checkCoast = integer(raw.checkCoast ?? 0, 'checkCoast')
     this.retryPlots.clear()
     const plots = raw.retryPlots ?? []
@@ -191,6 +204,11 @@ export class Campaign {
   }
   noPlot(type: string, tick: number) {
     this.retryPlots.set(type, tick + 450)
+  }
+
+  // Defense placement runs before production and movement.
+  watchAir(f: Front) {
+    f.airPost = this.airPost = watchAir(f, this.airPost)
   }
 
   step(f: Front, oil: boolean, rescue: boolean, bridge: Row | undefined, repair: boolean) {
@@ -320,6 +338,7 @@ export class Campaign {
     if (tick >= 1800 || f.count('yard') || f.count('mcv') > 1) this.expansion.recover(f)
     if (!oil && !rescue && f.count('yard')) this.expansion.step(f)
     const tryEntry = this.entryLimiter(f)
+    coverApproach(f)
     fortresses(f, tryEntry, rescue)
     if (!rescue && !staffBunker(f)) reactors(f, tryEntry)
     this.recon.step(f, oil, repair, rescue, tryEntry)
@@ -366,6 +385,7 @@ export class Campaign {
     airPressure(f, targets, fallout)
     focusFire(f, this.chasing)
     respond(f, this.chasing)
+    clearBuildings(f)
     if (h.faction === 'allies') garrison(f)
     defend(f)
     const landing = abilities(f, this.strike, this.wave, this.waited)

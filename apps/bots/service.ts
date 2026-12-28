@@ -2,6 +2,7 @@ import { driveable, footprint, partners, repairBay, ring } from '@ra2remake/engi
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 import { groundFire } from './geography.js'
+import { portUnderFire } from './fleet.js'
 
 // Normal miners pick their own refinery. With no production left, direct
 // each full load to a working ally, preserving the current gathering trip.
@@ -141,13 +142,17 @@ export function service(f: Front, rescue: boolean) {
     for (const dock of docks) {
       const def = products[dock.type]!
       const naval = def.producers.includes('naval')
-      if (busy.has(dock.id) || (!naval && (rescue || unsafe(f.center(dock))))) continue
+      if (
+        busy.has(dock.id) ||
+        (naval ? portUnderFire(f, f.center(dock)) : rescue || unsafe(f.center(dock)))
+      )
+        continue
       const patient = patients.find((r) => {
         if (assigned.has(r.id) || ship(r) !== naval || tag(r.type, 'miner') || repairCar(r)) return false
         // Ships repair alongside the yard. Its centre is an occupied
         // foundation and can even be in a different movement region.
         if (naval) {
-          if (r.hp * 10 > r.maxHp * 8 && f.siegeFleet.length) return false
+          if (r.hp * 10 > r.maxHp * 8 && (f.siegeFleet.length || f.airPost)) return false
           return [...ring(dock, def.width, def.height)].some(
             (at) => connected(units[r.type]!.movement, r, at) && (!unsafe(at) || r.hp * 2 <= r.maxHp),
           )

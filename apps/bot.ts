@@ -547,6 +547,7 @@ export class Bot {
       force,
       enemy,
     )
+    this.campaign?.watchAir(field)
     if (this.tried.size && this.campaign)
       for (const r of my)
         if (building(products[r.type]!)) this.tried.delete(r.type + ':' + (r.y * b.width + r.x))

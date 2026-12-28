@@ -110,6 +110,7 @@ export function fortresses(f: Front, tryEntry: TryEntry, rescue: boolean) {
         missing.includes(r.type) &&
         !f.assigned.has(r.id) &&
         !r.own!.controllers &&
+        !r.own!.status?.pathBlocked &&
         !r.own!.status?.mission &&
         distance(r, host) <= (local ? 18 : 10) ** 2 &&
         (r.type === 'cleg' || f.connected('foot', r, host)),
@@ -117,14 +118,14 @@ export function fortresses(f: Front, tryEntry: TryEntry, rescue: boolean) {
     for (const type of missing) {
       if (room <= 0) break
       const r = pool
-        .filter((u) => u.type === type && !f.assigned.has(u.id))
-        .sort((a, b) => distance(a, host) - distance(b, host))[0]
+        .filter((u) => u.type === type && !f.assigned.has(u.id) && (!u.combat?.deployed || local))
+        .sort((a, b) => distance(a, host) - distance(b, host))
+        .find((u) => tryEntry(u))
       if (r) {
-        if (r.combat?.deployed) {
-          if (!local) continue
-          f.issue(r, 'order:deploy', { deployed: false })
-        } else if (tryEntry(r)) f.issue(r, 'order:enter', { target: host.id })
-        else continue
+        // Apply the boarding retry limit before folding a sentry. If
+        // another crew can reach the ramp, leave this guard in cover.
+        if (r.combat?.deployed) f.issue(r, 'order:deploy', { deployed: false })
+        else f.issue(r, 'order:enter', { target: host.id })
         room--
         boarding = true
       } else if (local) {
@@ -473,7 +474,10 @@ export function intercept(f: Front) {
   for (const r of f.force) {
     if (assigned.has(r.id) || products[r.type]!.group === 'naval' || tag(r.type, 'bomber') || !f.near(r))
       continue
-    const intruder = agents.find((e) => distance(r, e) <= 13 ** 2 && canFire(f, r, e))
+    // A deployed guard cannot follow an engineer at the far side of
+    // the base. A forced, out-of-range order silences it indefinitely.
+    const reach = r.combat?.deployed ? f.profile[r.type]!.range : 13
+    const intruder = agents.find((e) => distance(r, e) <= reach ** 2 && canFire(f, r, e))
     if (intruder) {
       assigned.add(r.id)
       const order = r.own!.order
