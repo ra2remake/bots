@@ -154,6 +154,38 @@ function scoutGoal(f: Front, scout: Row, recent: Point[], chart: ReadonlySet<num
 
 const sector = (width: number, p: Point) => Math.floor(p.y / 8) * width + Math.floor(p.x / 8)
 
+// A column can exhaust the search around a cleared base while outposts
+// on another bank are still in the shroud. Use the briefing for locations
+// only. A captured oil derrick may be the first sign of a remote garrison.
+function scoutOutpost(f: Front) {
+  if (
+    f.tick <= 9000 ||
+    f.tick % 300 ||
+    f.h.satellite ||
+    !f.starts.length ||
+    !f.starts.every(f.visible) ||
+    !f.visible(f.objective) ||
+    f.enemies.some((r) => !f.tag(r.type, 'insignificant') || !claimable(f.products[r.type]!))
+  )
+    return
+  const flyers = f.force.filter(
+    (r) => f.units[r.type]!.movement === 'air' && !r.combat?.deployed && !r.combat?.passengers,
+  )
+  if (!flyers.length) return
+  let best: { r: Row; at: Point; cost: number } | undefined
+  for (const at of f.b.sites) {
+    if (f.visible(at) || !claimable(f.products[at.type]!)) continue
+    for (const r of flyers) {
+      const order = r.own!.order
+      if (order.kind === 'move' && distance(order.destination, at) <= 4) return
+      if (f.assigned.has(r.id) || !f.idle(r)) continue
+      const cost = distance(r, at) / f.units[r.type]!.speed ** 2
+      if (!best || cost < best.cost) best = { r, at, cost }
+    }
+  }
+  if (best) f.move(best.r, best.at)
+}
+
 function survey(f: Front) {
   const { b, home, starts, products, tag, connected } = f
   const sites: Site[] = []
@@ -417,6 +449,7 @@ export class Recon {
       move,
       ready,
     } = f
+    if (!reserve) scoutOutpost(f)
     const origin = JSON.stringify([home, ...starts, ...f.gaps])
     // A lost scout's last sighting can still inform a flank. Clear any
     // contact contradicted by fresh vision. Never issue orders by memory.
