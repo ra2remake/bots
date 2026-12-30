@@ -34,17 +34,26 @@ export function watchAir(f: Front, previous?: AirPost): AirPost | undefined {
       distance(f.home, r) < 36 ** 2,
   )
   const hornet = planes.find((r) => f.tag(r.type, 'carrier-plane'))
+  // A single heavy bomber can loiter over a power plant and strip the
+  // whole base of static coverage. Track its approach before the third one.
+  const raid = planes.length >= 3 || planes.some((r) => f.tag(r.type, 'bomber'))
   const salvo =
-    !ships.length && !hornet && planes.length < 3
+    !ships.length && !hornet && !raid
       ? f.enemies.filter(
           (r) => r.combat?.missile && r.combat.missile.progress > 0 && distance(r, f.home) < 30 ** 2,
         )
       : []
-  if (!ships.length && !hornet && planes.length < 3 && salvo.length < 2) return last
+  if (!ships.length && !hornet && !raid && salvo.length < 2) return last
   const until = f.tick + 1200
   if (last && !ships.length && [...planes, ...salvo].some((r) => distance(r, last) < 18 ** 2))
     return { ...last, until }
-  const sites = f.my.filter((r) => f.profile[r.type]!.asset && !r.combat?.construction?.reverse)
+  // A sortie over a captured oil field calls for interception too. Keep
+  // the yard and ore economy ahead of outposts and ignore distant ships.
+  const sites = f.my.filter(
+    (r) =>
+      (f.profile[r.type]!.asset || (!ships.length && f.tag(r.type, 'tech-site'))) &&
+      !r.combat?.construction?.reverse,
+  )
   const threats = ships.length ? ships : hornet ? [hornet] : salvo.length ? salvo : planes
   let best = Infinity,
     post: Point | undefined
@@ -53,8 +62,11 @@ export function watchAir(f: Front, previous?: AirPost): AirPost | undefined {
       const at = f.center(site)
       const gap = distance(at, source)
       if (gap > (ships.length ? 31 : hornet || salvo.length ? 20 : 14) ** 2) continue
+      const outpost = !f.profile[site.type]!.asset
+      if (outpost && gap > 10 ** 2) continue
       const score =
-        Math.sqrt(gap) -
+        Math.sqrt(gap) +
+        (outpost ? 12 : 0) -
         (f.tag(site.type, 'refinery') ? 8 : 0) -
         (f.attackers.get(source.id) === site ? 12 : 0)
       if (score >= best) continue

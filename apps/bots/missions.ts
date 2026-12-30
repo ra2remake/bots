@@ -2,12 +2,13 @@ import {
   building,
   CELL,
   nearest,
+  partners,
   ring,
   type Point,
   type Row,
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { canFire } from './defense.js'
-import { type Front, distance, groundReach, type TryEntry } from './front.js'
+import { type Front, distance, groundReach, ineffectivePistols, type TryEntry } from './front.js'
 import { exitOpen } from './islands.js'
 import { passage } from './routes.js'
 
@@ -20,6 +21,40 @@ function engage(f: Front, r: Row, target: Row) {
   const order = r.own!.order
   if (order.kind !== 'attack' || order.target !== target.id)
     f.issue(r, 'order:attack', { target: target.id })
+}
+
+// An intact drop can outlive the player it was sent to fight. Leave
+// isolated sentries and guards at friendly sites in place. Once a squad
+// starts its advance it can spread out beyond the old landing zone.
+function resumeDrop(f: Front, r: Row, troops: Row[], targets: Row[]) {
+  if (!f.h.eliminatedPlayers.length || f.near(r)) return false
+  if (f.enemies.some((e) => distance(r, e) <= 12 ** 2 && (f.armed(e) || f.intruder(e)))) return false
+  if (r.own!.status?.mission?.kind === 'advance') {
+    f.assigned.add(r.id)
+    return true
+  }
+  if (
+    !targets.length ||
+    !f.idle(r) ||
+    !f.h.eliminatedPlayers.some(
+      (p) =>
+        !partners(f.b.teams, p, f.info.player) &&
+        f.b.starts[p - 1] &&
+        distance(r, f.b.starts[p - 1]!) <= 24 ** 2,
+    ) ||
+    troops.filter((u) => u.own!.status?.origin === 'airdrop' && distance(u, r) <= 10 ** 2).length < 4
+  )
+    return false
+  for (const group of [f.my, f.teammates])
+    if (group.some((b) => building(f.products[b.type]!) && distance(b, r) <= 12 ** 2)) return false
+  for (const goal of targets) {
+    const at = f.roads.approach(r, nearest(r, goal, f.products[goal.type]!), 4)
+    if (!at || !f.roads.walk(r, at)?.length) continue
+    if (r.combat?.deployed) f.issue(r, 'order:deploy', { deployed: false })
+    else f.move(r, at, true)
+    return true
+  }
+  return false
 }
 
 // Wrecks and drops create new actors. The origin travels with the new
@@ -47,6 +82,7 @@ export function rallyInfantry(f: Front, targets: Row[]) {
     }
     const range = deploy ? f.b.guns[d.alternate]!.range / CELL : 0
     const victim = drop && priority.find((t) => distance(r, t) <= 24 ** 2 && canFire(f, r, t))
+    if (drop && !victim && resumeDrop(f, r, troops, targets)) continue
     if (victim && deploy && distance(r, nearest(r, victim, f.products[victim.type]!)) > range ** 2) {
       const at = f.approach(r, f.center(victim), Math.floor(range))
       if (at) {
@@ -284,6 +320,27 @@ export function navalCommando(f: Front, rescue: boolean) {
     }
 }
 
+// Direct fire paths end within weapon range of the nearest foundation
+// cell. A wall or another building can close that corner while leaving
+// another face open for a charge.
+function plantingRoute(f: Front, r: Row, goal: Row): Point | false | undefined {
+  const charge = f.products[r.type]!.demolition
+  const d = f.products[goal.type]!
+  if (!charge || !building(d) || f.tag(goal.type, 'c4-proof')) return
+  const near = nearest(r, goal, d)
+  const reach = f.b.guns[charge]!.range / CELL
+  if (distance(r, near) <= reach ** 2 || f.roads.approach(r, near, reach)) return
+  const area = f.roads.zones(f.units[r.type]!.movement).at
+  const from = area(r)
+  if (!from) return
+  let entry: Point | false = false
+  for (const p of ring(goal, d.width, d.height, 1)) {
+    if (area(p) !== from || f.foundations().has(p.y * f.b.width + p.x)) continue
+    if (!entry || distance(r, p) < distance(r, entry)) entry = p
+  }
+  return entry
+}
+
 export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
   for (const r of f.force) {
     if (!['tany', 'boris', 'yuripr'].includes(r.type) || f.assigned.has(r.id)) continue
@@ -298,15 +355,59 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
     const nearby = f.enemies.find(
       (p) => !building(f.products[p.type]!) && distance(p, r) <= 7 ** 2 && reachable(p),
     )
+    // When the fleet has exhausted its known targets, keep scouting
+    // inland. The last power plant can be outside every ship's sight.
+    if (
+      !nearby &&
+      !targets.length &&
+      r.type === 'tany' &&
+      !f.land &&
+      !f.near(r) &&
+      f.enemies.some((p) => ineffectivePistols(f.b, r, p) && distance(p, r) <= 14 ** 2)
+    ) {
+      const start = f.starts.find((s) => distance(r, s) <= 26 ** 2)
+      if (start) {
+        const area = f.roads.zones(route).at,
+          shore = area(r)
+        const post =
+          shore && [start, ...ring(start, 1, 1, 8)].find((p) => !f.visible(p) && area(p) === shore)
+        if (post) {
+          f.move(r, post)
+          continue
+        }
+      }
+    }
+    const priority = (a: Row, b: Row) =>
+      strategicValue(f, b) - strategicValue(f, a) || distance(a, r) - distance(b, r)
+    let entry: Point | false | undefined
     const target =
       (!psy && nearby) ||
       targets
         .filter(reachable)
-        .sort(
-          (a, b) => strategicValue(f, b) - strategicValue(f, a) || distance(a, r) - distance(b, r),
-        )[0] ||
+        .sort(priority)
+        .find((goal) => {
+          entry = plantingRoute(f, r, goal)
+          return entry !== false
+        }) ||
       nearby
-    if (!target) continue
+    if (!target) {
+      // The deck blocks a direct attack on the high bank. Keep the same
+      // objective ranking on both sides when leaving the underpass.
+      if (r.under && r.type === 'tany' && f.idle(r)) {
+        const charge = f.b.guns[f.products[r.type]!.demolition]
+        const { under: _, ...outside } = r
+        for (const goal of targets.slice().sort(priority)) {
+          const d = f.products[goal.type]!
+          if (!charge || !building(d)) continue
+          const path = f.roads.path(r, nearest(r, goal, d), charge.range / CELL, f.foundations())
+          const exit = path?.find((p) => !p.under)
+          if (!exit || !canFire(f, { ...outside, ...exit }, goal)) continue
+          f.move(r, exit)
+          break
+        }
+      }
+      continue
+    }
     // A short walk to a valuable building can still cross a defended
     // pass. Join the next wave there, without delaying a local shot,
     // a naval target or a commando already dropped behind the lines.
@@ -343,6 +444,7 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
         continue
       }
     }
-    engage(f, r, target)
+    if (entry) f.move(r, entry)
+    else engage(f, r, target)
   }
 }

@@ -328,7 +328,8 @@ export class Vanguard {
         if (air && !airReach(this.b, r, target, gun.range)) continue
         if (
           gun.mode === 'control' &&
-          (r.combat?.controlled ||
+          (this.support.campaign?.controlPaused(target.id, this.last) ||
+            r.combat?.controlled ||
             target.combat?.controlled ||
             (v.immune &&
               !(meta.effect === 'psi-building' && building(t) && !v.tags.includes('psi-immune'))))
@@ -403,8 +404,10 @@ export class Vanguard {
             state.order.destination.y !== y
           )
             send('order:bombard', { x, y })
-        } else if (state.order.kind !== 'attack' || state.order.target !== best.id)
+        } else if (state.order.kind !== 'attack' || state.order.target !== best.id) {
+          if (u.tags.includes('tether')) this.support.campaign?.recordControl(best.id, this.last)
           send('order:attack', { target: best.id })
+        }
       } else if (state.order.kind === 'bombard') {
         managed.add(r.id)
         send('order:stop', {})

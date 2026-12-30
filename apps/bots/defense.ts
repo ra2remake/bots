@@ -1,7 +1,48 @@
 import { building, CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
-import { airReach, distance, overWater, validMatchup, type Front, type TryEntry } from './front.js'
+import {
+  airReach,
+  bunkerTank,
+  distance,
+  overWater,
+  validMatchup,
+  type Front,
+  type TryEntry,
+} from './front.js'
 import { groundFire } from './geography.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
+
+// Neutral area guards can camp the barracks door. They are not a rival
+// base or a reason to mobilise the entire army. Use one local weapon.
+export function guardBarracks(f: Front) {
+  if (!f.has('barracks')) return
+  const hazard = f.rows.find(
+    (e) =>
+      !e.owner &&
+      f.tag(e.type, 'default-area-guard') &&
+      f.armed(e) &&
+      f.units[e.type]!.movement === 'foot' &&
+      f.my.some((r) => f.provides(r.type, 'barracks') && distance(f.center(r), e) <= 5 ** 2),
+  )
+  if (!hazard) return
+  const crew = f.queue.get('infantry')
+  if (crew && f.tag(crew, 'engineer') && (f.factories || f.h.fundsPerPeriod)) f.queue.delete('infantry')
+  if (f.my.some((r) => r.own!.order.kind === 'attack' && r.own!.order.target === hazard.id)) return
+  const responder = f.my.find((r) => {
+    if (!f.ready(r) || f.assigned.has(r.id) || !f.idle(r) || !f.armed(r)) return false
+    const gap = distance(f.center(r), hazard)
+    const range = f.profile[r.type]!.range
+    return (
+      range >= 3 &&
+      (gap <= range ** 2 ||
+        (f.products[r.type]!.group === 'vehicle' &&
+          gap <= 11 ** 2 &&
+          !f.profile[r.type]!.miner &&
+          f.connected(f.units[r.type]!.movement, r, hazard))) &&
+      canFire(f, r, hazard)
+    )
+  })
+  if (responder) f.issue(responder, 'order:attack', { target: hazard.id })
+}
 
 // Give a forward bunker its first two rifles before filling spare power
 // slots. A blackout still takes precedence, and troops en route count.
@@ -241,7 +282,7 @@ export function loadCrews(f: Front, tryEntry: TryEntry) {
           const reach = vehicle ? 10 : shelter ? 22 : f.contested && host.type === 'nabnkr' ? 17 : 12
           if (distance(r, host) > reach ** 2) return false
           if (shelter && (r.combat?.deployed || !f.idle(r) || groundFire(f)(host))) return false
-          if (bunker) return products[r.type]!.group === 'vehicle' && tag(r.type, 'antiair')
+          if (bunker) return bunkerTank(f, r, host.type)
           if (ifv) return r.type === 'snipe'
           if (shelter || !vehicle) return tag(r.type, 'occupy')
           return tag(r.type, 'sentry') || tag(r.type, 'basic')
@@ -538,10 +579,48 @@ export function garrison(f: Front) {
   const { home, tag, products, assigned } = f
   let gi = 3,
     sentry = 4
-  const yard = f.my.find((u) => tag(u.type, 'yard'))
+  const yard = f.yard
   if (!yard) {
-    for (const r of f.force)
-      if (r.combat?.deployed && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) assigned.add(r.id)
+    // A picket of ordinary infantry just outside firing range can pin
+    // an entire garrison forever. Leave two men behind and send a squad
+    // only with local superiority and a short approach, never under fire.
+    const troops = f.count('basic')
+    const reserve = f.land && f.has('barracks') && !f.factories && !f.mcvs.length && troops >= 7
+    const target = reserve && f.threats[0]
+    const sweep =
+      target &&
+      !f.attackers.size &&
+      troops >= 2 + 2 * f.threats.length &&
+      f.threats.every((e) => tag(e.type, 'basic') && !e.combat?.deployed && !e.combat?.moving)
+    const squad = sweep
+      ? f.force.filter((r) => tag(r.type, 'basic') && f.near(r) && !assigned.has(r.id) && f.idle(r))
+      : []
+    const close =
+      squad.length >= 5 && target && (f.roads.path(squad[0]!, target, 3)?.length ?? Infinity) <= 15
+    const sortie = reserve && (!f.threats.length || close)
+    let rear = 0
+    for (const r of f.force) {
+      if (!r.combat?.deployed || (!tag(r.type, 'basic') && !tag(r.type, 'sentry'))) continue
+      if (
+        sortie &&
+        tag(r.type, 'basic') &&
+        f.near(r) &&
+        !r.own!.status?.origin &&
+        !assigned.has(r.id) &&
+        f.idle(r)
+      ) {
+        if (rear >= 2) {
+          f.issue(r, 'order:deploy', { deployed: false })
+          continue
+        }
+        rear++
+      }
+      assigned.add(r.id)
+    }
+    if (close && target) {
+      const mobile = squad.filter((r) => !r.combat?.deployed)
+      if (mobile.length >= 5) for (const r of mobile) f.move(r, target, true)
+    }
     return
   }
   const box = products[yard.type]!
@@ -600,12 +679,19 @@ export function garrison(f: Front) {
       }
     }
     if (!r.combat?.deployed) {
-      // A guard next to a jammed column must finish stepping aside.
-      // Otherwise it deploys again as soon as it passes a guard post.
+      // Finish yielding before deploying again. A threat at a distant
+      // outpost should not interrupt a short step off the mining lane.
+      const walk = r.own!.order
       if (
-        !f.threats.length &&
-        r.own!.order.kind === 'move' &&
-        f.armor.some((u) => u.own!.status?.pathBlocked && distance(u, r) <= 10 ** 2)
+        walk.kind === 'move' &&
+        ((!f.threats.length &&
+          f.armor.some((u) => u.own!.status?.pathBlocked && distance(u, r) <= 10 ** 2)) ||
+          (f.h.credits < 1500 &&
+            !r.own!.status?.mission &&
+            distance(r, walk.destination) <= 8 ** 2 &&
+            f.refineries.some((u) => distance(f.center(u), r) <= 8 ** 2) &&
+            f.miners.some((u) => distance(u, r) <= 10 ** 2) &&
+            !f.threats.some((u) => distance(u, r) < 10 ** 2)))
       ) {
         assigned.add(r.id)
         continue
@@ -689,6 +775,8 @@ export function crush(f: Front) {
   }
 }
 
+export const INTERCEPT_RADIUS = 16
+
 // Keep local focus fire from starting a pursuit while the next wave forms.
 // Intercept at a fixed point inside the perimeter. Idle units still fire
 // automatically in weapon range and can turn back when the attacker leaves.
@@ -715,7 +803,7 @@ export function holdLine(f: Front, r: Row) {
       return
     }
   }
-  const first = threats.find((e) => distance(e, home) < 16 ** 2 && canFire(f, r, e))
+  const first = threats.find((e) => distance(e, home) < INTERCEPT_RADIUS ** 2 && canFire(f, r, e))
   if (order.kind === 'attack') {
     const target = f.enemies.find((e) => e.id === order.target)
     if (target) {
@@ -723,7 +811,7 @@ export function holdLine(f: Front, r: Row) {
       const dx = Math.max(0, target.x - r.x, r.x - target.x - d.width + 1)
       const dy = Math.max(0, target.y - r.y, r.y - target.y - d.height + 1)
       const reach =
-        r.own!.status?.mission?.kind === 'advance' && distance(target, home) <= 16 ** 2
+        r.own!.status?.mission?.kind === 'advance' && distance(target, home) <= INTERCEPT_RADIUS ** 2
           ? Math.max(range, units[r.type]!.sight)
           : range
       if (dx * dx + dy * dy <= (reach + 1) ** 2) return
@@ -784,7 +872,7 @@ export function holdLine(f: Front, r: Row) {
 }
 
 export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) {
-  const { b, units, tag, products } = f
+  const { b, units, products } = f
   const v = units[victim.type]!,
     d = products[r.type]!,
     profile = f.profile[r.type]!,
@@ -801,12 +889,7 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     return false
   const air = !!victim.combat?.landing || (v.movement === 'air' && !victim.combat?.parked)
   const water = overWater(b, victim, f.h.bridgeDamage)
-  if (
-    profile.tags.has('ifv') &&
-    r.own?.status?.firstPassenger &&
-    tag(r.own.status.firstPassenger, 'engineer')
-  )
-    return false
+  if (f.repairCar(r)) return false
   const guns = r.combat?.deployed && d.alternate ? [d.alternate] : profile.guns
   const unsafe = f.unsafeApproach.get(r.id)
   return guns.some((id) => {

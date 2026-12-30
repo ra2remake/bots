@@ -4,7 +4,7 @@ import { passage } from './routes.js'
 import { coverage, multipleRivals } from './column.js'
 import { alliedFront } from './geography.js'
 import { canFire } from './defense.js'
-import { distance, type Front } from './front.js'
+import { claimable, distance, type Front } from './front.js'
 
 function alliedColumn(f: Front) {
   return f.teammates.filter(
@@ -229,6 +229,62 @@ export function reinforce(f: Front, wave: ReadonlySet<number>) {
   }
 }
 
+// When both field income and the armoured force are gone, avoid
+// keeping every rifleman on an empty mining run. Let one scout the
+// unseen fringe of a cleared base from reachable land, including a
+// nearby shore. Only an actual sighting can become an attack target.
+export function sweepBase(f: Front, targets: Row[]) {
+  const { h, starts } = f
+  if (
+    f.tick < 27000 ||
+    !f.land ||
+    h.satellite ||
+    !h.harvested ||
+    h.credits >= 300 ||
+    h.fields.length ||
+    h.fundsPerPeriod ||
+    f.threats.length ||
+    f.armor.length ||
+    f.armedEnemies.some((e) => !f.tag(e.type, 'miner') && !f.tag(e.type, 'worker'))
+  )
+    return
+  const r = f.force.find((u) => f.tag(u.type, 'basic') && !u.combat?.deployed && !f.assigned.has(u.id))
+  if (!r) return
+  const mission = r.own!.status?.mission
+  if (mission?.kind === 'advance') {
+    f.assigned.add(r.id)
+    return
+  }
+  if (targets.length) {
+    // A flash of contact with an engineer may have interrupted the
+    // search. Resume on a visible nearby structure within firing reach.
+    const site = targets.find(
+      (e) =>
+        distance(r, e) <= 22 ** 2 &&
+        !e.combat?.c4 &&
+        !e.combat?.construction?.reverse &&
+        canFire(f, r, e),
+    )
+    if (site && f.idle(r)) f.issue(r, 'order:attack', { target: site.id })
+    return
+  }
+  if (f.tick % 450 || !f.idle(r)) return
+  for (const start of starts) {
+    if (!f.visible(start) || !f.connected('foot', r, start)) continue
+    for (let n = 1; n <= 16; n++) {
+      for (const p of ring(start, 1, 1, n)) {
+        const tile = f.b.tiles[p.y]?.[p.x]
+        if (!tile || !f.b.terrain[tile]!.air || f.visible(p)) continue
+        const at = f.approach(r, p, 2)
+        if (!at || distance(at, r) < 4 || f.blocked().has(at.y * f.b.width + at.x)) continue
+        if (f.armedEnemies.some((e) => distance(e, at) <= (f.profile[e.type]!.range + 2) ** 2)) continue
+        f.move(r, at, true)
+        return
+      }
+    }
+  }
+}
+
 export function protectMines(f: Front, wave: ReadonlySet<number>) {
   const { mines, force, tag, home, armedEnemies, assigned } = f
   const protectedFields: Point[] = []
@@ -306,6 +362,29 @@ export function protectMines(f: Front, wave: ReadonlySet<number>) {
           f.connected(f.units[r.type]!.movement, r, mine),
       )
       .sort((a, b) => distance(a, mine) - distance(b, mine))
+    // Two guards crossing a bend may keep swapping destinations as the
+    // nearest one changes. Preserve both marches until a route fails or
+    // the mine actually needs help. No saved association outlives a move.
+    const lead = escort[0]?.own?.status?.mission
+    if (
+      !attackers.length &&
+      escort.length > 1 &&
+      lead?.kind === 'advance' &&
+      mines.some((m) => m !== mine && f.profile[m.type]!.slaveMine && !distance(lead.target, m))
+    ) {
+      const enRoute = escort.find((r) => {
+        const status = r.own!.status
+        return (
+          !status?.pathBlocked &&
+          status?.mission?.kind === 'advance' &&
+          !distance(status.mission.target, mine)
+        )
+      })
+      if (enRoute) {
+        assigned.add(enRoute.id)
+        continue
+      }
+    }
     for (const r of escort.slice(0, attackers.length ? 2 : 1)) {
       // An isolated defensive escort must not chase a miner into a turret.
       const local = f.contested && attackers.length ? f.shortRoute(r, 16) : undefined
@@ -472,6 +551,14 @@ export function search(f: Front, r: Row) {
   for (let j = 0; j < 32 && n; j++) {
     const p = b.minerals[(phase * 37 + j * 19) % n]!
     if (unknown(f, r, p)) return p
+  }
+  // A remote derrick may still have a garrison after the starting
+  // base falls. The briefing supplies locations, never current owners.
+  for (let j = 0; j < b.sites.length; j++) {
+    const site = b.sites[(phase + j) % b.sites.length]!
+    const box = f.products[site.type]!
+    if (!claimable(box) || f.visible(site)) continue
+    for (const p of ring(site, box.width, box.height)) if (unknown(f, r, p)) return p
   }
   for (let i = 0; i < 3; i++) {
     const radius = 10 * (((phase + i) % 3) + 1)

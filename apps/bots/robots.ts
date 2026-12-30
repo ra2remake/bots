@@ -267,6 +267,16 @@ export class Robots {
       if (tick - this.waiting > 5400 && (!robot || !f.has('factory'))) return
       for (const r of fresh) {
         f.assigned.add(r.id)
+        // A failed trip to the rally point can leave a robot in a
+        // factory exit. Let the short clearing move finish before
+        // redirecting it across the base on the next decision.
+        const walk = r.own!.order
+        if (
+          walk.kind === 'move' &&
+          !r.own!.status?.mission &&
+          (distance(r, walk.destination) <= 8 ** 2 || f.clearingExit(r, walk.destination))
+        )
+          continue
         if (rally && distance(r, rally) > 5 ** 2 && (!local || local(r))) f.move(r, rally)
         else if (f.idle(r)) f.stage(r)
       }

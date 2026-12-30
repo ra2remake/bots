@@ -1,5 +1,5 @@
 import { partners, ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { claimable, distance, type Front } from './front.js'
+import { claimable, distance, localReach, type Front } from './front.js'
 import { passage } from './routes.js'
 
 type Landing = { site: Point; shore: Point; target: Row | undefined }
@@ -137,6 +137,35 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
   return best
 }
 
+// On a narrow shore the tile used to disembark may be on the wrong
+// side of the carrier. Recall it only if it seals every local entrance.
+function clearLanding(f: Front, boat: Row, crew: Row, target: Row) {
+  if (
+    !crew.own?.status?.pathBlocked ||
+    !f.idle(crew) ||
+    distance(crew, boat) > 3 ** 2 ||
+    distance(crew, target) > 7 ** 2 ||
+    !f.ready(boat) ||
+    !f.idle(boat) ||
+    boat.combat?.passengers ||
+    boat.combat?.moving ||
+    (f.units[boat.type]!.movement === 'air' && !boat.combat?.parked)
+  )
+    return
+  const { width, height } = f.products[target.type]!
+  const entries = [...ring(target, width, height)]
+  const traffic = f.parkedTraffic(crew)
+  const key = boat.y * f.b.width + boat.x
+  const open = () =>
+    entries.some(localReach(f.b, crew, 'foot', 8, (x, y) => traffic.has(y * f.b.width + x)))
+  // Foot traffic normally ignores aircraft. A landed helicopter occupies
+  // the same ground cell as a parked hovercraft.
+  traffic.add(key)
+  if (open()) return
+  traffic.delete(key)
+  if (open()) returnHome(f, boat)
+}
+
 // The occupied transport and the engineer's entry mission are persistent
 // game state. Unloading gives the engineer a new id, so find him on shore.
 export function expedition(f: Front, reserved?: number): boolean {
@@ -177,6 +206,7 @@ export function expedition(f: Front, reserved?: number): boolean {
       if (!f.idle(ashore)) f.issue(ashore, 'order:stop')
     } else if (via !== shore) f.move(ashore, via)
     else if (target) {
+      if (boat) clearLanding(f, boat, ashore, target)
       if (m?.kind !== 'enter' || m.target !== target.id)
         f.issue(ashore, 'order:enter', { target: target.id })
     } else f.move(ashore, shore)
@@ -258,7 +288,19 @@ export function regroup(f: Front, r: Row) {
     returnHome(f, r)
     return false
   }
-  if (r.own!.order.kind !== 'idle') {
+  const order = r.own!.order
+  if (order.kind !== 'idle') {
+    // Above a roof or a parked unit the engine steers toward a nearby
+    // landing pad. Stopping on every decision resets that approach.
+    if (
+      order.kind === 'move' &&
+      f.units[r.type]!.movement === 'air' &&
+      !r.combat?.parked &&
+      Math.max(Math.abs(r.x - order.destination.x), Math.abs(r.y - order.destination.y)) <= 3 &&
+      f.parkedTraffic(r).has(r.y * f.b.width + r.x) &&
+      f.connected('foot', order.destination, f.home)
+    )
+      return false
     f.issue(r, 'order:stop')
     return false
   }

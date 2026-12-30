@@ -1,6 +1,8 @@
 import { ring, type Point, type Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front } from './front.js'
+import { distance, outlet, type Front } from './front.js'
 import type { passage } from './routes.js'
+
+const localRepairSteps = 32
 
 // Keep the path to a broken crossing available during both placement
 // and traffic control. A new building can close it after the crew starts.
@@ -18,7 +20,7 @@ export function repairLane(f: Front) {
       .sort((a, b) => distance(a, crew) - distance(b, crew))[0]
     if (!hut) continue
     const walk = f.roads.path(crew, hut, 1.5, f.foundations())
-    if (walk && walk.length <= 32) for (const p of walk) clear.add(p.y * f.b.width + p.x)
+    if (walk && walk.length <= localRepairSteps) for (const p of walk) clear.add(p.y * f.b.width + p.x)
   }
   return clear
 }
@@ -62,7 +64,64 @@ function offensiveBridge(f: Front, group: number) {
   )
 }
 
-export function canDispatch(f: Front, available: boolean) {
+// After the last ore is gone a partially paid ship or tank may never
+// finish. Release its deposit only to reopen a road for a stranded force,
+// and only if it will pay for the whole crew without another delivery.
+export function repairBudget(f: Front, crew: string) {
+  const { h } = f
+  if (
+    f.land ||
+    !h.harvested ||
+    h.fields.length ||
+    h.fundsPerPeriod ||
+    f.armor.length < 3 ||
+    f.miners.some((r) => r.own?.status?.cargo) ||
+    f.count('engineer')
+  )
+    return
+  const job = h.queues.infantry[0]
+  if (job) return job.type === crew ? 'training' : undefined
+  const cost = h.prices[crew] ?? f.units[crew]!.cost
+  if (h.credits >= cost) return 'cash'
+  for (const lane of ['naval', 'vehicle'] as const) {
+    const order = h.queues[lane][0]
+    if (
+      !order?.stuck ||
+      order.paused ||
+      f.tag(order.type, 'miner') ||
+      h.credits + order.paid >= order.cost
+    )
+      continue
+    const gap = cost - h.credits - order.paid
+    if (gap <= 0) return { lane }
+    // In a depleted stalemate one duplicate turret can make up the
+    // shortfall. Require a nearby replacement, no fighting at home and
+    // no second queue that could swallow the crew's pay.
+    if (f.tick < 27000 || f.threats.length || Object.values(h.queues).flat().length !== 1) continue
+    const guards = f.my.filter(
+      (r) =>
+        f.products[r.type]!.group === 'defense' &&
+        f.tag(r.type, 'guard') &&
+        f.ready(r) &&
+        f.near(r) &&
+        !f.assigned.has(r.id),
+    )
+    const value = (r: Row) => r.own?.status?.saleValue ?? 0
+    const sell = guards
+      .filter(
+        (r) =>
+          f.products[r.type]!.sellable &&
+          value(r) >= gap &&
+          value(r) <= cost &&
+          guards.some((other) => other !== r && other.type === r.type && distance(r, other) <= 6 ** 2),
+      )
+      .sort((a, b) => value(a) - value(b))[0]
+    if (sell) return { lane, sell }
+  }
+  return undefined
+}
+
+export function canDispatch(f: Front, available: boolean, funded: boolean) {
   const { products, home, h } = f
   const nearby = f.threats.filter(
     (r) => !r.combat?.missile && !products[r.type]!.marine && distance(home, r) < 14 ** 2,
@@ -72,7 +131,7 @@ export function canDispatch(f: Front, available: boolean) {
   // Funding a repair in instalments can free an entire stranded column.
   const affordable = h.credits >= 800 || (f.armor.length >= 3 && h.credits >= 150 && h.fundsPerPeriod > 0)
   return (
-    affordable &&
+    (affordable || funded) &&
     f.count('yard') > 0 &&
     !f.my.some((r) => f.tag(r.type, 'engineer') && r.own!.status?.mission?.kind === 'exit')
   )
@@ -92,8 +151,56 @@ export function bridgeTask(
   island: boolean,
   group: number | undefined,
   route: ReturnType<typeof passage> | undefined,
+  offensiveOnly = false,
 ) {
-  const { b, home, rows, products } = f
+  const search = (origin: Point) =>
+    selectBridge(f, workers, foot, island, group, route, offensiveOnly, origin)
+  const task = search(f.home)
+  const primary = f.h.primary?.infantry
+  if (
+    task ||
+    !route ||
+    workers.length ||
+    !island ||
+    f.land ||
+    f.h.queues.infantry.length ||
+    !primary ||
+    f.armor.filter((r) => f.near(r) && f.units[r.type]!.movement === 'track').length < 3
+  )
+    return task
+
+  // A walled construction yard can be sealed off from its own barracks.
+  // Before training a new crew for a stranded column, check the real
+  // infantry exit. Keep the same threat and bridge eligibility checks.
+  const barracks = f.my.find((r) => r.id === primary)
+  if (!barracks || !f.ready(barracks)) return
+  const door = outlet(barracks, f.products[barracks.type]!)
+  if (
+    !door ||
+    !f.near(door) ||
+    f.foundations().has(door.y * f.b.width + door.x) ||
+    !f.connected(foot, f.home, door) ||
+    f.roads.walk(f.home, door)
+  )
+    return
+  const alternate = search(door)
+  // Only pay for this extra crew on a local route. Distant crossings
+  // often reopen before the new engineer can even reach the hut.
+  const walk = alternate?.contact && f.roads.walk(door, alternate.destination)
+  return walk && walk.length <= localRepairSteps ? alternate : undefined
+}
+
+function selectBridge(
+  f: Front,
+  workers: Row[],
+  foot: string,
+  island: boolean,
+  group: number | undefined,
+  route: ReturnType<typeof passage> | undefined,
+  offensiveOnly: boolean,
+  origin: Point,
+) {
+  const { b, rows, products } = f
   const key = (p: Point) => p.y * b.width + p.x
   const area = route && workers.length ? f.roads.zones(foot).at : undefined
   let traffic: ReturnType<Front['layout']> | undefined
@@ -102,13 +209,14 @@ export function bridgeTask(
     task: Repair | undefined
   for (const hut of f.damagedHuts) {
     if (hut.group === undefined || (group !== undefined && group !== hut.group)) continue
+    if (offensiveOnly && !offensiveBridge(f, hut.group)) continue
     const actual = rows.find((r) => r.x === hut.x && r.y === hut.y && r.type === hut.type)
     if (!actual && f.visible(hut)) continue
     const box = products[hut.type]!
     const reach = island ? Infinity : route && offensiveBridge(f, hut.group) ? 90 : 24
-    // An empty team tests from home before reserving a production slot.
+    // An empty team tests the anticipated route before reserving a crew.
     for (const worker of workers.length ? workers : [undefined]) {
-      const from = worker ?? home
+      const from = worker ?? origin
       const gap = distance(from, hut)
       if (gap > (reach + Math.hypot(box.width, box.height)) ** 2) continue
       if (

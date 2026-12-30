@@ -37,13 +37,27 @@ export function overWater(b: Briefing, r: Row, damage?: Readonly<Record<number, 
   )
 }
 
+// Classic Tanya's pistols barely overcome a Chrono Miner's regeneration.
+// A focus order here can pull her back from a landing every few seconds.
+// YR lets her use a charge on ground vehicles instead.
+export function ineffectivePistols(b: Briefing, r: Row, target: Row) {
+  if (r.type !== 'tany' || b.weapons[b.products[r.type]!.demolition]?.ground) return false
+  const unit = b.units[target.type]!
+  return (
+    !unit.weapons.length &&
+    unit.tags.includes('miner') &&
+    unit.tags.includes('selfheal') &&
+    (b.guns[b.units[r.type]!.weapons[0]!]?.verses[unit.armor] ?? 0) <= 1
+  )
+}
+
 export function validMatchup(
   b: Briefing,
   r: Row,
   target: Row,
   damage?: Readonly<Record<number, number>>,
 ) {
-  if (r.combat?.leaping || target.combat?.leaping) return false
+  if (r.combat?.leaping || target.combat?.leaping || ineffectivePistols(b, r, target)) return false
   // Direct fire cannot pass through a raised deck. Ground vehicles
   // on its low approach can still shoot into the underpass.
   if (!!r.under !== !!target.under) {
@@ -155,29 +169,34 @@ export function outlet(p: Point, d: Briefing['products'][string]) {
   return { x: p.x + x, y: p.y + y }
 }
 
-// Keep a real exit available on preplaced factories facing a cliff.
-// Parked units can move. Another foundation permanently seals the lane.
-export function vehicleOutlet(
-  f: Pick<Front, 'b' | 'products' | 'foundations' | 'connected'>,
-  r: Row,
-  movement = 'track',
-  home?: Point,
-) {
-  const d = f.products[r.type]!,
+// Use the same order as the factory, including the ground beside
+// the ramp a vehicle can reach when the main door is occupied.
+export function* vehicleExits(b: Briefing, r: Row, movement: string) {
+  const d = b.products[r.type]!,
     gate = outlet(r, d)
   if (!gate) return
-  const { tiles, terrain, levels, width } = f.b
+  const { tiles, terrain, levels } = b
   const level = (p: Point) => parseInt(levels?.[p.y]?.[p.x] ?? '0', 32)
   const ground = (p: Point) => {
     const tile = tiles[p.y]?.[p.x]
     return !!tile && !!terrain[tile]?.[movement] && Math.abs(level(p) - level(r)) <= 1
   }
-  const open = (p: Point) =>
-    ground(p) && !f.foundations().has(p.y * width + p.x) && (!home || f.connected(movement, home, p))
-  if (open(gate)) return gate
-  return rampTurns(r, d, gate).find(
-    ({ target, corners }) => open(target) && (!corners || corners.every(ground)),
-  )?.target
+  if (ground(gate)) yield gate
+  for (const { target, corners } of rampTurns(r, d, gate))
+    if (ground(target) && (!corners || corners.every(ground))) yield target
+}
+
+// Keep a real exit available on preplaced factories facing a cliff.
+// Parked units can move. Another foundation permanently seals the lane.
+export function vehicleOutlet(
+  f: Pick<Front, 'b' | 'foundations' | 'connected'>,
+  r: Row,
+  movement = 'track',
+  home?: Point,
+) {
+  for (const p of vehicleExits(f.b, r, movement))
+    if (!f.foundations().has(p.y * f.b.width + p.x) && (!home || f.connected(movement, home, p))) return p
+  return undefined
 }
 export type Route = (movement: string, from: Point, to: Point) => boolean
 export type Send = (type: string, data: PlayerIntent['payload']) => void
@@ -354,7 +373,7 @@ export function front(
   roads: Roads,
   states: Mask,
   { tag, my, types, count, has, profile }: ReturnType<typeof forces>,
-  hostile: readonly Row[],
+  enemies: Row[],
 ) {
   const connected: Route = (movement, from, to) => zones(movement)(from, to)
   const { products, units } = b,
@@ -372,8 +391,19 @@ export function front(
     miners: Row[] = [],
     refineries: Row[] = []
   const owned = new Set(types.keys())
+  const assigned = new Set<number>()
   let factories = 0
   for (const r of my) {
+    // A lifted vehicle normally drops out of ground targeting. Switching
+    // its own Magnetron to another target would immediately drop the load.
+    const beam = r.combat?.tractor
+    if (
+      beam &&
+      r.own!.order.kind === 'attack' &&
+      r.own!.order.target === beam.target &&
+      enemies.some((e) => e.id === beam.target && e.combat?.lifted)
+    )
+      assigned.add(r.id)
     const kind = profile[r.type]!,
       d = products[r.type]!
     if (kind.yard) yards.push(r)
@@ -392,7 +422,6 @@ export function front(
     ? house.faction
     : lead.map((r) => products[r.type]!.faction).find(Boolean) || house.faction
   const h = faction === house.faction ? house : { ...house, faction }
-  const enemies = hostile.filter((r) => !profile[r.type]!.wall)
   const teammates = b.teams?.[info.player]
     ? rows.filter(
         (r) =>
@@ -422,6 +451,10 @@ export function front(
     ['nanrct', 'yapowr', 'napowr', 'gapowr'].find((id) => generators.includes(id)) ??
     generators.sort((a, b) => products[b]!.power - products[a]!.power)[0]
   // Only a conventional refinery accepts cargo from trucks.
+  const repairCar = (r: Row) => {
+    const passenger = r.own?.status?.firstPassenger
+    return tag(r.type, 'ifv') && !!passenger && tag(passenger, 'engineer')
+  }
   const truckDepot = (id: string) => profile[id]!.depot
   const preferred: Record<string, string> = {
     proc: 'yarefn',
@@ -446,7 +479,6 @@ export function front(
     const lane = products[id]!.group
     if (lane !== 'civilian' && !h.queues[lane].length && !queue.has(lane)) queue.set(lane, id)
   }
-  const assigned = new Set<number>()
   const controlOrders = new Set<number>()
   const unsafeApproach = new Map<number, (point: Point) => boolean>()
   const idle = (r: Row) => r.own?.order.kind === 'idle' && !r.own.status?.mission
@@ -680,11 +712,36 @@ export function front(
     if (roads.bridgeLanes.size)
       for (const r of [...producers, ...teammates]) {
         if (!profile[r.type]!.factory || distance(home, r) > 36 ** 2) continue
-        const from = vehicleOutlet({ b, products, foundations, connected }, r)
+        const from = vehicleOutlet({ b, foundations, connected }, r)
         if (from) for (const k of roads.driveway(from)) access.add(k)
       }
     return access
   }
+  const parkedTraffic = (from: Row) => {
+    const traffic = roads.vehicleObstacles().copy()
+    const seats = units[from.type]!.movement === 'foot' ? new Map<number, number>() : undefined
+    for (const r of rows) {
+      if (r === from || r.combat?.moving || units[r.type]!.movement === 'air') continue
+      const group = products[r.type]!.group
+      const k = r.y * b.width + r.x
+      if (seats && r.own && group === 'infantry') {
+        const count = (seats.get(k) ?? 0) + 1
+        seats.set(k, count)
+        if (count < 3) continue
+      }
+      if (group === 'infantry' || group === 'vehicle') traffic.add(k)
+    }
+    return traffic
+  }
+  const byExit = (r: Row) =>
+    my.find((u) => {
+      const d = products[u.type]!
+      const at = d.producers.includes('vehicle') && outlet(u, d)
+      return at && distance(r, at) < 3 ** 2
+    })
+  const stagingRadius = 7
+  const clearingExit = (r: Row, dest: Point) =>
+    Math.max(Math.abs(dest.x - home.x), Math.abs(dest.y - home.y)) === stagingRadius && !!byExit(r)
   // Idle vehicles often stop on the factory's only path out of a
   // crowded base. Stage them on distinct tiles within supporting fire.
   const stage = (r: Row) => {
@@ -697,15 +754,10 @@ export function front(
       units[r.type]!.movement === 'air'
     )
       return
-    const gate = my.find((u) => {
-      const d = products[u.type]!
-      const at = d.producers.includes('vehicle') && outlet(u, d)
-      return at && distance(r, at) < 3 ** 2
-    })
-    if (gate) regroup(r, true)
+    if (byExit(r)) regroup(r, true)
   }
-  const shortRoute = (r: Row, radius = 10) => {
-    const fixed = foundations()
+  const shortRoute = (r: Row, radius = 10, avoidTraffic = false) => {
+    const fixed = avoidTraffic ? parkedTraffic(r) : foundations()
     return localReach(
       b,
       r,
@@ -718,8 +770,11 @@ export function front(
   const regroup = (r: Row, leavingFactory = false) => {
     // Raiding parties returning from across the map may need a long walk.
     // A new recruit clearing a factory door must stay on the near side.
-    const local = leavingFactory ? shortRoute(r, contested ? 10 : 14) : undefined
-    let dest = [...ring(home, 1, 1, 7)]
+    // After an unsuccessful hover move, do not keep requesting a
+    // second destination through the very same stationary vehicles.
+    const blockedRobot = tag(r.type, 'robot') && !!r.own?.status?.pathBlocked
+    const local = leavingFactory ? shortRoute(r, contested ? 10 : 14, blockedRobot) : undefined
+    let dest = [...ring(home, 1, 1, stagingRadius)]
       .filter(
         (p) =>
           distance(p, r) > 4 ** 2 &&
@@ -750,6 +805,7 @@ export function front(
   return {
     b,
     sides,
+    yard: yards.find((r) => distance(center(r), home) === 0) ?? yards[0],
     power,
     owned,
     types,
@@ -759,6 +815,10 @@ export function front(
     mines,
     miners,
     truckDepot,
+    repairCar,
+    parkedTraffic,
+    byExit,
+    clearingExit,
     stage,
     regroup,
     shortRoute,
@@ -827,6 +887,22 @@ export function front(
   }
 }
 export type Front = ReturnType<typeof front>
+
+// Keep the mobile strike force together. The home AA screen can man a
+// tank bunker, but not every vehicle with an AA weapon can enter one.
+export function bunkerTank(f: Front, r: Row, bunker: string) {
+  const d = f.products[r.type]!
+  return (
+    d.group === 'vehicle' &&
+    f.units[r.type]!.movement !== 'air' &&
+    f.tag(r.type, 'antiair') &&
+    d.bunkerable !== false &&
+    d.size <= f.products[bunker]!.loadLimit &&
+    !r.own!.controllers &&
+    !r.combat?.passengers &&
+    r.own!.status?.mission?.kind !== 'enter'
+  )
+}
 
 // A bunker or urban garrison need not have a weapon of its own. The
 // exact passenger weapons are not public. Allow for infantry firing out.

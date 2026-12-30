@@ -70,10 +70,7 @@ export function service(f: Front, rescue: boolean) {
   const { my, tag, products, units, ready, assigned, issue, h, connected, near } = f
   const vehicle = (r: Row) => products[r.type]!.group === 'vehicle' && units[r.type]!.movement !== 'air'
   const ship = (r: Row) => products[r.type]!.group === 'naval'
-  const repairCar = (r: Row) => {
-    const passenger = r.own!.status?.firstPassenger
-    return tag(r.type, 'ifv') && passenger && tag(passenger, 'engineer')
-  }
+  const { repairCar } = f
   const docks = my.filter(
     (r) => ready(r) && (tag(r.type, 'depot') || products[r.type]!.producers.includes('naval')),
   )

@@ -140,6 +140,31 @@ export function oilRecovery(f: Front) {
   f.plan(buy)
   return true
 }
+// With the last derrick gone in an oil-only game, there is no next delivery.
+// Combine stranded payments, keeping the orders nearest to completion first.
+// Reserve their remaining costs before accepting new plans from other lanes.
+export function lastOilBudget(f: Front) {
+  const { h, queue, products } = f
+  if (h.fundsPerPeriod || !h.passiveIncome) return
+  const jobs = Object.entries(h.queues).flatMap(([lane, items]) => {
+    const job = items[0]
+    if (!job || job.work >= products[job.type]!.time * 1000 || job.paused) return []
+    return [{ lane, cost: job.cost, due: job.cost - job.paid, paid: job.paid }]
+  })
+  let cash = h.credits + jobs.reduce((sum, job) => sum + job.paid, 0)
+  for (const job of jobs.sort((a, b) => a.due - b.due)) {
+    if (job.cost <= cash) cash -= job.cost
+    else f.send('build:cancel', { lane: job.lane })
+  }
+  for (const [lane, type] of queue) {
+    const cost = h.prices[type] ?? f.units[type]!.cost
+    if (cost <= cash) cash -= cost
+    else queue.delete(lane)
+  }
+  const basic = f.find('infantry', 'basic')
+  if (basic && (h.prices[basic] ?? f.units[basic]!.cost) <= cash) f.plan(basic)
+}
+
 // Selling a bonus refinery before the rollout loses the miner. Only retire
 // surplus capacity after observing the extra vehicle and keep the best depot.
 export function recycle(f: Front, e: Economy) {
@@ -239,5 +264,18 @@ export function emergencySale(f: Front, extractor: string | undefined, noTrucks:
   }
   if (!asset && last && !h.fundsPerPeriod)
     asset = factories.find((r) => selling(r) && cash + sale(r) + sale(last) >= rebuild)
+  // With no unloading dock even a full truck cannot finance the replacement.
+  // Trade the last factory only if this one sale restores a working ore line.
+  if (
+    !asset &&
+    !depots.length &&
+    !h.fundsPerPeriod &&
+    extractor &&
+    f.truckDepot(extractor) &&
+    (!noTrucks || products[extractor]!.bonus) &&
+    (h.fields.length || my.some((r) => tag(r.type, 'miner') && r.own?.status?.cargo)) &&
+    cash < rebuild
+  )
+    asset = factories.find((r) => selling(r) && cash + sale(r) >= rebuild)
   return asset ? { asset, replan: asset === last || factory(asset) } : undefined
 }

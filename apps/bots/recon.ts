@@ -8,13 +8,24 @@ import {
 } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
-import { claimable, distance, validMatchup, type Front, type TryEntry } from './front.js'
+import { claimable, distance, localReach, validMatchup, type Front, type TryEntry } from './front.js'
 import { crewReach, passage } from './routes.js'
 import { coverage, type Cover } from './column.js'
 import { groundFire } from './geography.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point; flank?: boolean }
 type Assignment = { site: number; until: number }
+
+// A distant order can fail because the bridge is broken beyond our
+// sight. Check its near approach without consulting hidden damage.
+function bridgeApproach(f: Front, r: Row, goal: Point, scout = false) {
+  if (!r.own!.status?.pathBlocked || f.units[r.type]!.movement !== 'foot') return
+  const path = f.roads.walk(r, goal)
+  if (!path) return
+  const crossing = path.findIndex((p) => !p.under && f.b.bridges[p.y * f.b.width + p.x] && !f.visible(p))
+  if (crossing > 0) return path[Math.min(15, crossing - 1)]
+  return scout ? path[15] : undefined
+}
 
 // The view supplies only visible cells, never the contents. Keep one
 // short trip in progress, without diverting a column or a working crew.
@@ -693,6 +704,27 @@ export class Recon {
         if (!f.idle(r)) issue(r, 'order:stop')
         continue
       }
+      // Even if the road first bends away from the derrick, finish a
+      // safe short leg on that road before retrying the distant order.
+      if (
+        prior &&
+        !mission &&
+        via === site.approach &&
+        order.kind === 'move' &&
+        distance(r, order.destination) <= 24 ** 2 &&
+        distance(order.destination, via) > 2 &&
+        f.roads
+          .walk(r, via)
+          ?.slice(0, 16)
+          .some((p) => !distance(p, order.destination)) &&
+        route(r, order.destination) === order.destination
+      )
+        continue
+      const leg = f.idle(r) ? bridgeApproach(f, r, via) : undefined
+      if (leg && route(r, leg) === leg) {
+        move(r, leg)
+        continue
+      }
       if (via !== site.approach || (site.flank && distance(r, via) > 1)) {
         move(r, via)
         continue
@@ -771,11 +803,18 @@ export class Recon {
         return
       }
       if (order.kind === 'attack' || (!f.idle(r) && order.kind !== 'move')) return
+      // A leap can land a dog in a sealed pocket. Recheck fixed
+      // obstacles before cycling through the entire list of objectives.
+      if (r.own!.status?.pathBlocked && !r.under && f.units[r.type]!.movement === 'foot') {
+        const fixed = f.foundations()
+        const canStep = localReach(f.b, r, 'foot', 1, (x, y) => fixed.has(y * f.b.width + x))
+        if (![...ring(r, 1, 1)].some(canStep)) return
+      }
       const at = scoutGoal(f, r, this.recent, this.chart, available)
       if (!at) return
       this.recent.push(at)
       if (this.recent.length > 6) this.recent.shift()
-      move(r, at)
+      move(r, bridgeApproach(f, r, at, true) ?? at)
     }
     // Keep the first visible infiltrator as the dogs' shared target.
     // The perimeter test only rules out bait across a nearby pass.

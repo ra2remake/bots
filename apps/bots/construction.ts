@@ -8,11 +8,21 @@ import {
   neighbors,
   ring,
   siteClear,
+  stageDelay,
   wallLine,
 } from '@ra2remake/engine/modules/tactics/api.js'
 import { canPlace, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, localAreas, localReach, outlet, vehicleOutlet, type Front } from './front.js'
+import {
+  bunkerTank,
+  distance,
+  localAreas,
+  localReach,
+  outlet,
+  vehicleExits,
+  vehicleOutlet,
+  type Front,
+} from './front.js'
 import { alliedFront, deposits, groundFire, miningPosts } from './geography.js'
 
 // Measure the road across the direction of travel, including height
@@ -273,7 +283,14 @@ export function coastPriority(f: Front, allowTransport = false) {
 // road to the front is sealed. Compare the roads entering a small square
 // before and after construction, including auto-linked sections of wall.
 // An empty pocket enclosed by the new building need not carry traffic.
-function splitsRoad(f: Front, type: string, site: Point, movement: string, spans?: ReadonlySet<number>) {
+function splitsRoad(
+  f: Front,
+  type: string,
+  site: Point,
+  movement: string,
+  ramps: Point[],
+  spans?: ReadonlySet<number>,
+) {
   const { b, products } = f
   const box = products[type]!
   const center = { x: site.x + Math.floor(box.width / 2), y: site.y + Math.floor(box.height / 2) }
@@ -291,25 +308,41 @@ function splitsRoad(f: Front, type: string, site: Point, movement: string, spans
       (x >= site.x && x < site.x + box.width && y >= site.y && y < site.y + box.height),
   )
   const exits = new Map<number, Point>()
-  for (const p of ring(center, 1, 1, radius)) {
+  const mark = (p: Point) => {
     const id = after(p)
     if (id && !exits.has(id)) exits.set(id, p)
   }
+  for (const p of ring(center, 1, 1, radius)) mark(p)
+  // An empty pocket off the ramp can swallow a whole queue when
+  // the main gate is busy. Require two distinct landing cells. One
+  // occupied cell stops further deliveries there, and any actual
+  // vehicle in danger of being trapped is protected below.
+  const landing = new Map<number, Point>()
+  for (const p of ramps) {
+    const id = after(p)
+    if (!id || exits.has(id)) continue
+    const first = landing.get(id)
+    if (!first) landing.set(id, p)
+    else if (distance(first, p)) exits.set(id, p)
+  }
   // An approach along the edge of a plateau may end inside this crop.
-  // Don't seal friendly vehicles into that dead end with the last wall.
+  // Don't trap a friendly vehicle or mobile infantry in a dead end.
   for (const group of [f.my, f.teammates])
     for (const r of group) {
       if (
         Math.abs(r.x - center.x) >= radius ||
         Math.abs(r.y - center.y) >= radius ||
         !(
-          f.tag(r.type, 'engineer') ||
-          (f.products[r.type]!.group === 'vehicle' && f.units[r.type]!.movement === movement)
+          (f.products[r.type]!.group === 'infantry' &&
+            f.units[r.type]!.movement === 'foot' &&
+            !r.combat?.deployed &&
+            !f.profile[r.type]!.worker) ||
+          (f.products[r.type]!.group === 'vehicle' &&
+            (f.units[r.type]!.movement === movement || f.units[r.type]!.movement === 'wheel'))
         )
       )
         continue
-      const id = after(r)
-      if (id && !exits.has(id)) exits.set(id, r)
+      mark(r)
     }
   if (exits.size < 2) return false
   const before = localAreas(b, center, movement, radius, solid)
@@ -322,6 +355,57 @@ function splitsRoad(f: Front, type: string, site: Point, movement: string, spans
   return false
 }
 
+// The shipyard itself can cut its launch cell off from an otherwise
+// connected sea. Test the normal exit or the nearest water on the rim,
+// leaving the repair apron passable, just as it is for sailing ships.
+function openHarbour(f: Front, type: string, site: Point) {
+  const d = f.products[type]!
+  const out = outlet(site, d)
+  if (!out) return true
+  const fixed = f.roads.vehicleObstacles()
+  const passable = (p: Point) => {
+    const tile = f.b.tiles[p.y]?.[p.x]
+    return tile && f.b.terrain[tile]!.float && !fixed.has(p.y * f.b.width + p.x)
+  }
+  const gap = (p: Point) => Math.abs(p.x - out.x) + Math.abs(p.y - out.y)
+  const at = passable(out)
+    ? out
+    : [...ring(site, d.width, d.height)].filter(passable).sort((a, b) => gap(a) - gap(b))[0]
+  if (!at) return false
+  const reach = localReach(
+    f.b,
+    at,
+    'float',
+    8,
+    (x, y) =>
+      fixed.has(y * f.b.width + x) ||
+      (x >= site.x && x < site.x + d.solidRows && y >= site.y && y < site.y + d.height),
+  )
+  // A ship can travel eight cells into a bay even after the last channel
+  // to the sea has been cut. Only check the full basin if a previously
+  // open local route disappears. A longer way around an island is fine.
+  let open = false
+  let before: typeof reach | undefined
+  let basin: ReturnType<Front['zones']> | undefined
+  for (const p of ring(at, 1, 1, 8)) {
+    if (reach(p)) {
+      open = true
+      continue
+    }
+    if (!passable(p)) continue
+    before ??= localReach(f.b, at, 'float', 8, (x, y) => fixed.has(y * f.b.width + x))
+    if (!before(p)) continue
+    if (!basin) {
+      const proposed = fixed.copy()
+      for (let x = site.x; x < site.x + d.solidRows; x++)
+        for (let y = site.y; y < site.y + d.height; y++) proposed.add(y * f.b.width + x)
+      basin = f.roads.zones('float', proposed)
+    }
+    if (!basin(at, p)) return false
+  }
+  return open
+}
+
 // A clear door can still lead to a cul-de-sac between a cliff and the base.
 // Test a bounded piece of terrain using the engine's elevation and corner rules.
 // Other factories with an already blocked exit must not freeze construction.
@@ -329,25 +413,36 @@ function factoryAccess(f: Front, type: string) {
   const { b, products } = f
   const d = products[type]!
   const movement = b.units[f.find('vehicle', 'tank') ?? '']?.movement ?? 'track'
-  const gates: Point[] = []
+  type Gate = Point & { foot?: boolean }
+  const gates: Gate[] = []
+  const ramps: Point[] = []
+  for (const group of [f.my, f.teammates])
+    for (const r of group)
+      if (products[r.type]!.producers.includes('vehicle') && !f.tag(r.type, 'command-post'))
+        ramps.push(...vehicleExits(b, r, movement))
   for (const r of f.my) {
     const box = products[r.type]!
-    const at = box.producers.includes('vehicle')
-      ? vehicleOutlet(f, r, movement)
-      : d.wallRange && box.producers.includes('infantry') && outlet(r, box)
-    if (at) gates.push(at)
+    if (box.producers.includes('vehicle')) {
+      const at = vehicleOutlet(f, r, movement)
+      if (at) gates.push(at)
+    } else if (d.wallRange && (box.producers.includes('infantry') || box.provides.includes('cloner'))) {
+      // The vats deliver a copy through a barracks door without owning
+      // an infantry queue. Keep a way out even while the door is empty.
+      const at = outlet(r, box)
+      if (at) gates.push({ ...at, foot: true })
+    }
     if (d.wallRange && box.unload) gates.push({ x: r.x + box.unload.x + 1, y: r.y + box.unload.y })
   }
   const factory = d.producers.includes('vehicle')
   if (d.producers.includes('naval') && !gates.length) return
   const fixed = f.foundations()
   const radius = 14
-  function open(gate: Point, site?: Point, spans?: ReadonlySet<number>, field?: Point) {
+  function open(gate: Gate, site?: Point, spans?: ReadonlySet<number>, field?: Point) {
     if (gate.x < 0 || gate.y < 0 || gate.x >= b.width || gate.y >= b.tiles.length) return false
     const reachable = localReach(
       b,
       gate,
-      movement,
+      gate.foot ? 'foot' : movement,
       radius,
       (x, y) =>
         fixed.has(y * b.width + x) ||
@@ -360,7 +455,7 @@ function factoryAccess(f: Front, type: string) {
   }
   const active = gates.filter((at) => open(at))
   return (site: Point, spans?: ReadonlySet<number>, field?: Point) => {
-    if (splitsRoad(f, type, site, movement, spans)) return Infinity
+    if (splitsRoad(f, type, site, movement, ramps, spans)) return Infinity
     for (const gate of active) {
       if (
         site.x > gate.x + radius + d.wallRange ||
@@ -371,12 +466,13 @@ function factoryAccess(f: Front, type: string) {
         continue
       if (!open(gate, site, spans)) return Infinity
     }
-    // A refinery placed across a choke can leave a full truck on the
-    // wrong side. Check the ramp after placing its foundation. A long
-    // route outside the local crop remains a valid fallback.
+    // Even a Chrono Miner needs a way out after teleporting to unload.
+    // For distant ore, at least require a way out of the local area.
+    // Keep a trapped ramp as a fallback when no better site exists.
     if (d.unload && field) {
       const ramp = { x: site.x + d.unload.x + 1, y: site.y + d.unload.y }
-      if (distance(ramp, field) <= radius ** 2 && !open(ramp, site, undefined, field)) return 600
+      const close = distance(ramp, field) <= radius ** 2
+      if (!open(ramp, site, undefined, close ? field : undefined)) return 600
     }
     const at = factory && outlet(site, d)
     // Small islands may not have a 14-tile route anywhere. A side exit
@@ -451,19 +547,37 @@ function wallSite(
   // Four corners can enclose an entire yard. Reject automatic links
   // across a driveway, including links to a neighbouring enclosure.
   const access = factoryAccess(f, type)
-  for (const { at } of points.sort(
-    (a, b) => b.priority - a.priority || distance(a.at, f.objective) - distance(b.at, f.objective),
-  )) {
-    const spans = wallLine(
+  // observedTravel can display drive carry before the vehicle books
+  // its next cell. Infantry steps already have real reservations.
+  // Check the whole possible link as well, so the only road doesn't
+  // depend on a passing tank preventing part of a wall from spawning.
+  const blocked = f.blocked()
+  const incoming = new Set<number>()
+  for (const r of f.rows) {
+    if (r.combat?.moving && products[r.type]!.driveSteps) incoming.add(key(r.combat.moving))
+  }
+  const withoutSteps = { has: (k: number) => !incoming.has(k) && blocked.has(k) }
+  const links = (at: Point, mask: Pick<PlacementMask, 'has'>) =>
+    wallLine(
       at,
       d.wallRange,
       (p) => p.x >= 0 && p.x < b.width && built.has(key(p)),
       (p) =>
-        siteClear(b, d, b.units[type]!.movement, p, f.blocked()) &&
+        siteClear(b, d, b.units[type]!.movement, p, mask) &&
         b.levels?.[at.y]?.[at.x] === b.levels?.[p.y]?.[p.x],
     )
+  for (const { at } of points.sort(
+    (a, b) => b.priority - a.priority || distance(a.at, f.objective) - distance(b.at, f.objective),
+  )) {
+    const spans = links(at, blocked)
     if (spans.some((p) => busy.has(key(p)) || !perimeter.has(key(p)))) continue
-    if (access?.(at, new Set(spans.map(key))) !== Infinity) return at
+    if (access?.(at, new Set(spans.map(key))) === Infinity) continue
+    if (built.size && incoming.size) {
+      const possible = links(at, withoutSteps)
+      if (possible.length > spans.length && access?.(at, new Set(possible.map(key))) === Infinity)
+        continue
+    }
+    return at
   }
   return undefined
 }
@@ -585,6 +699,20 @@ function outpost(f: Front, type: string, busy: PlacementMask, tried?: ReadonlySe
     )
       return false
     const p = center(r)
+    // Let the AA lane cover repeated sorties before replacing a sentry
+    // that cannot shoot back. A visible landing still needs a ground gun.
+    if (
+      f.airPost &&
+      distance(p, f.airPost) <= 12 ** 2 &&
+      !tag(type, 'antiair') &&
+      !f.enemies.some(
+        (u) =>
+          distance(u, p) <= 13 ** 2 &&
+          (products[u.type]!.group === 'infantry' || tag(u.type, 'transport')) &&
+          f.units[u.type]!.movement !== 'air',
+      )
+    )
+      return false
     return (
       (tag(r.type, 'tech-site') || distance(p, home) >= 15 ** 2) &&
       !covered.some((q) => distance(q, p) <= 6 ** 2)
@@ -722,6 +850,26 @@ export function fortify(f: Front, earlyYard: boolean) {
   }
 }
 
+// A barracks or a sentry can consume the last foundation large enough
+// to start mining. Stop scanning as soon as another choice exists.
+function lastRefineryPlot(f: Front, busy: PlacementMask) {
+  if (!f.yard || f.h.harvested || f.mines.length || f.has('proc')) return
+  const type = f.find('structure', 'proc')
+  if (!type) return
+  const yard = f.yard,
+    box = f.products[yard.type]!,
+    d = f.products[type]!
+  let plot: Point | undefined
+  for (let y = yard.y - d.height - d.adjacent; y <= yard.y + box.height + d.adjacent; y++)
+    for (let x = yard.x - d.width - d.adjacent; x <= yard.x + box.width + d.adjacent; x++) {
+      const at = { x, y }
+      if (!siteClear(f.b, d, f.units[type]!.movement, at, busy)) continue
+      if (plot) return
+      plot = at
+    }
+  return plot && { plot, d }
+}
+
 // On cramped plateaus, leave a native factory plot even if a captured
 // plant can already build tanks. Its tech tree may be different.
 function openingPlot(f: Front, busy: PlacementMask) {
@@ -734,7 +882,7 @@ function openingPlot(f: Front, busy: PlacementMask) {
   const type = Object.keys(f.products).find(
     (id) => f.profile[id]?.factory && f.products[id]!.faction === f.h.faction,
   )
-  const yard = f.my.find((r) => f.tag(r.type, 'yard'))
+  const yard = f.yard
   if (!type || !yard) return
   const d = f.products[type]!,
     box = f.products[yard.type]!
@@ -751,6 +899,21 @@ function openingPlot(f: Front, busy: PlacementMask) {
     .sort((a, b) => distance(b, enemy) - distance(a, enemy))
     .find((p) => access?.(p) === 0)
   return plot && { plot, d }
+}
+
+// A second port can speed a busy shared queue even on a single ocean.
+// Do not reserve the money on a stalled queue or an ineffective discount.
+function expandDock(f: Front, type: string) {
+  const { h, b, products } = f
+  if (b.multipleFactory >= 100 || h.low) return false
+  if (h.queues.structure[0]?.type === type) return true
+  const job = h.queues.naval[0]
+  if (!job || job.paused || job.stuck || h.credits < 7000) return false
+  const timing = products[job.type]!.factoryTiming
+  return (
+    !timing ||
+    stageDelay(timing, 100, 2, b.multipleFactory) < stageDelay(timing, 100, 1, b.multipleFactory)
+  )
 }
 
 export function site(f: Front, type: string, campaign: boolean, tried?: ReadonlySet<string>) {
@@ -776,26 +939,37 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
   }
   const anchors = my.filter((r) => products[r.type]!.anchor)
   const factory = d.producers.includes('vehicle')
-  const saved = campaign && !factory && !d.producers.includes('naval') ? openingPlot(f, busy) : undefined
-  // A cramped island may have no 5x3 plot left. Use only the allied
-  // construction yards that the current match actually permits.
-  if (campaign && b.allyBase && (factory || d.producers.includes('naval')))
+  const proc = d.provides.includes('proc')
+  const saved =
+    campaign && !factory && !d.producers.includes('naval')
+      ? ((proc ? undefined : lastRefineryPlot(f, busy)) ?? openingPlot(f, busy))
+      : undefined
+  // A nearby ally may have occupied our last plot. Borrow their build
+  // radius for the first refinery only if every home candidate fails.
+  const localAnchors = anchors.length
+  const firstMine = proc && !f.has('proc') && !f.mines.length && !f.h.harvested
+  if (campaign && b.allyBase && (firstMine || factory || d.producers.includes('naval')))
     for (const ally of f.teammates)
       if (
         tag(ally.type, 'yard') &&
         products[ally.type]!.anchor &&
         f.ready(ally) &&
-        (!factory || (distance(home, ally) <= 28 ** 2 && connected('track', home, ally)))
+        ((!factory && !firstMine) || (distance(home, ally) <= 28 ** 2 && connected('track', home, ally)))
       )
         anchors.push(ally)
-  const proc = d.provides.includes('proc')
   // Avoid losing adjacent power stations and the yard to the same bomb.
   const generators =
     campaign && d.power > 0
       ? my.filter((r) => products[r.type]!.power > 0 || tag(r.type, 'yard')).map(center)
       : []
   const bunker = campaign && d.group === 'defense' && tag(type, 'open')
-  const crew = bunker ? my.filter((r) => tag(r.type, 'occupy')) : []
+  const tankBunker = bunker && tag(type, 'tankbunker')
+  const crew = tankBunker
+    ? f.armor.filter((r) => bunkerTank(f, r, type))
+    : bunker
+      ? my.filter((r) => tag(r.type, 'occupy'))
+      : []
+  if (tankBunker && !crew.length) return
   const dock = d.producers.includes('naval') && campaign ? coastPriority(f, true) : undefined
   const water = dock && f.zones('float').at
   const ports = (rows: readonly Row[]) =>
@@ -804,6 +978,10 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     )
   const served = water && ports(my)
   const allied = water && ports(f.teammates)
+  const expand =
+    served?.size === 1 &&
+    my.filter((r) => products[r.type]!.producers.includes('naval')).length === 1 &&
+    expandDock(f, type)
   // Do not spend the first escort's budget opening an unrelated coast
   // while our existing port is under naval bombardment.
   const besieged =
@@ -831,10 +1009,25 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     (!campaign ||
       (!tag(type, 'superweapon') && !tag(type, 'cloner') && !tag(type, 'satellite') && !tag(type, 'gap')))
   let aim: Aim = defense ? (campaign ? defenseAim(f, type) : objective) : home
-  // At a choke, measure to the nearest edge of the bunker. A mobile
-  // unit outside firing range on the far bank need not displace it.
-  const gateFire = (bunker && aim.gate) || extend ? groundFire(f, d) : undefined
-  const unsafe = !gateFire && campaign && (bunker || dock || proc) ? groundFire(f) : undefined
+  // A barracks rebuilt under a gun can keep resetting the factory queue.
+  // A power plant near a remote derrick can be in range of a carrier
+  // even when its centre is out of range. Check the nearest edge.
+  // Keep an exposed plot as a fallback if the entire base is under fire.
+  const vulnerable = campaign && (factory || d.provides.includes('barracks') || d.power > 0)
+  const directFire = (bunker && aim.gate) || extend || vulnerable ? groundFire(f, d) : undefined
+  const unsafe = !directFire && campaign && (bunker || dock || proc) ? groundFire(f) : undefined
+  // A cheap gun can contest one turret. Building it in overlapping
+  // arcs over and over loses the gun before it can protect the pass.
+  const batteries =
+    campaign && sentry(type)
+      ? f.enemies.flatMap((r) => {
+          if (r.combat?.disabled || !building(products[r.type]!)) return []
+          const range = r.combat?.passengers
+            ? Math.max(6, f.profile[r.type]!.range)
+            : f.profile[r.type]!.range
+          return range ? [{ at: center(r), reach: range ** 2 }] : []
+        })
+      : []
   const movement = units[d.bonus]?.movement ?? units[d.deploy]?.movement ?? 'track'
   const patches =
     proc && campaign
@@ -869,7 +1062,8 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
   const access = campaign ? factoryAccess(f, type) : undefined
   let score = Infinity,
     winner: Point | undefined
-  for (const r of anchors) {
+  for (const [index, r] of anchors.entries()) {
+    if (firstMine && index === localAnchors && winner) break
     const box = products[r.type]!
     const xMax = Math.min(b.width - d.width, r.x + box.width + d.adjacent)
     const yMax = Math.min(b.tiles.length - d.height, r.y + box.height + d.adjacent)
@@ -881,13 +1075,15 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
         const p = { x, y }
         if (!siteClear(b, d, units[type]!.movement, p, busy)) continue
         const at = { x: x + Math.floor(d.width / 2), y: y + Math.floor(d.height / 2) }
-        const exposed = gateFire ? gateFire(p, 0.5) : unsafe?.(at, 1.5)
+        const exposed = directFire ? directFire(p, 0.5) : unsafe?.(at, 1.5)
         if (
           bunker &&
           (exposed ||
             (crew.length &&
-              !crew.some(
-                (u) => distance(u, at) <= (aim.gate ? 15 : 11) ** 2 && connected('foot', u, at),
+              !crew.some((u) =>
+                tankBunker
+                  ? distance(u, p) <= 12 ** 2 && connected(units[u.type]!.movement, u, p)
+                  : distance(u, at) <= (aim.gate ? 15 : 11) ** 2 && connected('foot', u, at),
               )))
         )
           continue
@@ -895,9 +1091,10 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
         if (dock && water) {
           const area = water(at),
             priority = dock(at)
-          if (!priority || served?.has(area)) continue
+          if (!priority || (served?.has(area) && !expand)) continue
           if (besieged && !besieged.has(area)) continue
-          value += (allied?.has(area) ? 450 : 0) - (priority - 1) * 380
+          // Keep a new, useful coast ahead of a production bonus.
+          value += served?.has(area) ? 900 : (allied?.has(area) ? 450 : 0) - (priority - 1) * 380
         }
         if (extend && distance(nearest(extend, p, d), extend) > 9 ** 2) value += 80
         if (aim.gate && aim.range) {
@@ -948,6 +1145,12 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           }
         }
         if (exposed) value += 800
+        let incoming = 0
+        for (const gun of batteries) {
+          if (distance(gun.at, at) > gun.reach) continue
+          value += incoming ? 500 : 80
+          incoming++
+        }
         if (campaign && f.driveways().size)
           for (const cell of footprint(p, d))
             if (f.driveways().has(cell.y * b.width + cell.x)) value += 450
@@ -963,6 +1166,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
         if (value >= score) continue
         for (const q of ring(p, d.width, d.height))
           if (busy.has(q.y * b.width + q.x)) value += proc && campaign ? 3 : 12
+        if (dock && value < score && !openHarbour(f, type, p)) value += 600
         if (access && value < score) value += access(p, undefined, field)
         if (value < score) {
           score = value

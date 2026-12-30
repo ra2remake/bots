@@ -297,8 +297,23 @@ export function produce(
   const fastTech =
     yr || !land || yuri || (f.sides.size > 1 && rich) || (allies && stock > 3600) || tick >= 22000
   const advanced = fastTech && (workers >= 2 || oil || rich || !land)
+  // A busy tank line can spend every delivery before cash reaches 1300.
+  // Oil-only games can spend each small payment immediately, even with
+  // three derricks. A mature, safe base can fund late research in instalments.
+  const established =
+    tick >= 22000 &&
+    !tech &&
+    armor.length >= 5 &&
+    (oil ? h.fundsPerPeriod >= 60 : !yr && workers >= 3 && stock >= 500) &&
+    !danger &&
+    !bombardment &&
+    !post &&
+    !h.low
   const ready =
-    stock > 1300 || (!land && stock > 600) || (soviet && rush >= 3 && workers >= 2 && stock > 800)
+    established ||
+    stock > 1300 ||
+    (!land && stock > 600) ||
+    (soviet && rush >= 3 && workers >= 2 && stock > 800)
   const basic = find('infantry', 'basic'),
     barracks = find('structure', 'barracks')
   // A captured Soviet factory can supply a longer-ranged, splash
@@ -328,8 +343,9 @@ export function produce(
     bunker &&
     !h.queues.defense.length &&
     numbers(bunker) < (mass ? 2 : 1) &&
-    (!yuri || !!armor.length) &&
-    (!soviet || !danger || site(f, bunker, true))
+    (tag(bunker, 'tankbunker')
+      ? !!armor.length && site(f, bunker, true)
+      : !soviet || !danger || site(f, bunker, true))
       ? bunker
       : undefined
   const guard = shelter ?? cheap
@@ -366,17 +382,64 @@ export function produce(
         distance(f.center(r), post) <= (f.profile[r.type]!.airRange - 2) ** 2,
     ).length < (heavy ? 3 : 2)
   const needAA = airCover < coverage || exposed
+  // A fresh heavy vehicle order can tie up the only line for an entire
+  // bombing run. Use the refund to field the first mobile battery in time.
+  if (
+    post &&
+    screen &&
+    factories &&
+    needAA &&
+    f.enemies.some((r) => tag(r.type, 'bomber') && f.armed(r) && distance(r, f.home) <= 18 ** 2) &&
+    !my.some((r) => mobileAA(f, r) && distance(r, f.home) <= 22 ** 2)
+  ) {
+    const job = h.queues.vehicle[0]
+    const cost = h.prices[screen] ?? units[screen]!.cost
+    if (
+      job &&
+      job.paid * 2 < job.cost &&
+      job.cost - job.paid > cost &&
+      stock + job.paid >= cost &&
+      !tag(job.type, 'antiair') &&
+      !tag(job.type, 'miner') &&
+      !tag(job.type, 'mcv') &&
+      !tag(job.type, 'slave-mine') &&
+      !products[job.type]!.marine
+    ) {
+      f.send('build:cancel', { lane: 'vehicle' })
+      f.queue.set('vehicle', screen)
+    } else if (!job && income) plan(screen)
+  }
   if (f.bridgeHead && !post && guards.length < 4 && cheap && income && stock >= 300 && !needPower(cheap))
     plan(cheap)
   if (post && income && stock >= 150) {
     if (needAA && !needPower(aa)) plan(aa)
-    const local = my.filter((r) => distance(r, post) <= 22 ** 2)
-    if (factories && local.filter((r) => mobileAA(f, r)).length < (heavy ? 3 : 2)) plan(screen)
+    // An outlying oil derrick can draw carrier fire across a strait.
+    // A home factory cannot fill a distant post indefinitely. Fund a
+    // second screen only when a local producer can supply it.
+    const local = (r: Row) => distance(r, post) <= 22 ** 2
+    const reinforce = (group: Row[], goal: number, lane: 'vehicle' | 'infantry') =>
+      group.length < goal ||
+      (group.length < 2 * goal &&
+        group.filter(local).length < goal &&
+        my.some(
+          (r) =>
+            products[r.type]!.producers.includes(lane) &&
+            f.ready(r) &&
+            (local(r) ||
+              (distance(f.center(r), post) <= 32 ** 2 &&
+                f.connected(lane === 'infantry' ? 'foot' : 'track', f.center(r), post))),
+        ))
     if (
-      local.filter((r) => products[r.type]!.group === 'infantry' && tag(r.type, 'antiair')).length <
-      (heavy ? 5 : 3)
+      factories &&
+      reinforce(
+        my.filter((r) => mobileAA(f, r)),
+        heavy ? 3 : 2,
+        'vehicle',
+      )
     )
-      plan(find('infantry', 'antiair'))
+      plan(screen)
+    const troops = my.filter((r) => products[r.type]!.group === 'infantry' && tag(r.type, 'antiair'))
+    if (reinforce(troops, heavy ? 5 : 3, 'infantry')) plan(find('infantry', 'antiair'))
   }
   const prism = find('defense', 'prism')
   if (f.portGun && income && stock >= 450 && !h.queues.defense.length && !f.queue.has('defense')) {
@@ -682,7 +745,14 @@ export function produce(
   if (soviet && yr && danger && rush < threats.length && !numbers('shk') && choices.includes('shk'))
     plan('shk')
   if (soviet && (rush >= 2 || mass) && numbers('flakt') < 4 && choices.includes('flakt')) plan('flakt')
-  if ((danger && troops < 3) || (orphaned && basic && stock >= units[basic]!.cost && troops < goal))
+  // Entrenched defenders do not fill the five places in a mobile
+  // infantry squad after the last factory and construction yard fall.
+  const infantryOnly = orphaned && !factories && land && !f.mcvs.length && f.has('barracks')
+  const infantryGoal = infantryOnly ? Math.max(goal, 10) : goal
+  if (
+    (danger && troops < 3) ||
+    (orphaned && basic && stock >= units[basic]!.cost && troops < infantryGoal)
+  )
     plan(basic)
   if (!danger && request.infantry && workers >= 3 && armor.length >= 3 && stock >= 350)
     plan(request.infantry)

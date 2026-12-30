@@ -2,6 +2,7 @@ import { CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { strategicValue } from './missions.js'
 import { canFire } from './defense.js'
+import { passage } from './routes.js'
 import { distance, type Front } from './front.js'
 
 // Inland sites often have no firing position at all. Cache the connected
@@ -311,6 +312,80 @@ function approachFleet(
       f.move(r, p)
       return
     }
+}
+
+function unchartedShore(f: Front, start: Point) {
+  if (!f.visible(start)) return start
+  for (let radius = 1; radius <= 12; radius++)
+    for (const p of ring(start, 1, 1, radius))
+      if (
+        !f.visible(p) &&
+        f.connected('foot', start, p) &&
+        !f.armedEnemies.some((e) => distance(p, e) <= (f.profile[e.type]!.range + 2) ** 2)
+      )
+        return p
+  return undefined
+}
+
+// A battery in range of an enemy plateau can still see nothing over
+// the cliff. Island crews and raids get their transports first.
+export function scoutShore(f: Front) {
+  if (
+    f.tick % 450 ||
+    f.land ||
+    f.h.satellite ||
+    !f.starts.length ||
+    f.threats.length ||
+    f.enemies.some((r) => f.products[r.type]!.marine)
+  )
+    return
+  const batteries = f.force.filter(
+    (s) =>
+      f.products[s.type]!.group === 'naval' &&
+      f.tag(s.type, 'artillery') &&
+      !f.assigned.has(s.id) &&
+      f.idle(s),
+  )
+  if (!batteries.length) return
+  const transports = f.my.filter((r) => f.tag(r.type, 'heavytransport'))
+  const free = transports.filter(
+    (r) =>
+      f.units[r.type]!.movement === 'hover' &&
+      !r.combat?.passengers &&
+      !f.assigned.has(r.id) &&
+      f.ready(r) &&
+      f.idle(r) &&
+      r.hp * 2 >= r.maxHp &&
+      !r.own!.status?.pathBlocked,
+  )
+  // Risk the last craft only with a substantial reserve. Do not
+  // replace a busy transport or displace a warship in the naval queue.
+  const reserve = free.length > 1 ? 3 : 10
+  const replacement = !transports.length && f.tick % 2700 === 0 && f.find('naval', 'heavytransport')
+  if (!free.length && !replacement) return
+  for (const start of f.starts) {
+    if (!batteries.some((s) => distance(s, start) <= (f.profile[s.type]!.range + 12) ** 2)) continue
+    const goal = unchartedShore(f, start)
+    if (!goal) continue
+    if (
+      replacement &&
+      f.units[replacement]!.movement === 'hover' &&
+      f.h.credits >= f.units[replacement]!.cost * reserve &&
+      f.connected('hover', f.home, goal)
+    ) {
+      f.plan(replacement)
+      return
+    }
+    for (const r of free.sort((a, b) => distance(a, start) - distance(b, start))) {
+      if (f.h.credits < f.units[r.type]!.cost * reserve) continue
+      // Take the same detour around visible defenders as a passenger
+      // raid. A direct order to the far side can cross the entire base.
+      const via = passage(f, 'hover', 'engineer')(r, goal, r)
+      if (!via || !f.roads.path(r, via)?.length) continue
+      f.move(r, via)
+      return
+    }
+  }
 }
 
 // Ships have different engagement rules. A submerged escort cannot

@@ -300,6 +300,9 @@ export function focusFire(f: Front, chasing: Map<number, number>) {
       const gap = distance(unit, nearest(unit, t.r, t.box))
       if (
         gap > reach ** 2 ||
+        // Redirecting a launcher to pursue a distant rifleman can turn
+        // it away from the siege on every approach to firing range.
+        (t.tier === 1 && gap > range ** 2 && f.tag(type, 'artillery') && f.tag(type, 'manual-fire')) ||
         !canFire(f, unit, t.r) ||
         (gap > range ** 2 && !f.connected(f.units[type]!.movement, unit, t.r))
       )

@@ -2,6 +2,7 @@ import {
   CELL,
   building,
   findPath,
+  lineOfFire,
   nearest,
   ring,
   type staticRegions,
@@ -147,7 +148,7 @@ export class Roads {
     this.shots.clear()
   }
 
-  path(r: Row, to: Point, range = 0, blocked = this.vehicleObstacles()) {
+  path(r: Point & { type: string }, to: Point, range = 0, blocked = this.vehicleObstacles()) {
     return findPath(this.terrain, r, to, this.b.units[r.type]!.movement, blocked, range * CELL)
   }
 
@@ -232,7 +233,9 @@ export class Roads {
     }
   }
 
-  zones(movement: string) {
+  zones(movement: string, preview?: PlacementMask) {
+    // A proposed foundation must not replace the current navigation cache.
+    if (preview) return this.terrainZones(movement, new Set(preview))
     this.refresh()
     let zones = this.areas.get(movement)
     if (!zones) {
@@ -274,11 +277,30 @@ export class Roads {
   // already in range and airborne attackers do not need a ground route.
   pursue(r: Row, target: Row, weapon: string) {
     const { products, units } = this.b
-    if (products[r.type]!.group !== 'vehicle' || units[r.type]!.movement === 'air') return true
+    // Shore infantry can fire downhill, but cannot chase a warship
+    // out to sea. Test for a firing position before peeling them off.
+    const group = products[r.type]!.group
+    if (
+      units[r.type]!.movement === 'air' ||
+      (group !== 'vehicle' && !(group === 'infantry' && products[target.type]!.marine))
+    )
+      return true
     const range = this.b.guns[weapon]!.range / CELL
     const at = nearest(r, target, products[target.type]!)
     const gap = (at.x - r.x) ** 2 + (at.y - r.y) ** 2
-    if (gap <= range ** 2 || gap > 14 ** 2) return true
+    if (gap > 14 ** 2) return true
+    // Don't peel off a passing column for a building screened by a
+    // cliff. Attack orders try to go around the cliff and can be lost
+    // below a bridge, sending the vehicle back to the same firing point.
+    const mission = r.own?.status?.mission
+    if (
+      mission?.kind === 'advance' &&
+      building(products[target.type]!) &&
+      (mission.target.x - at.x) ** 2 + (mission.target.y - at.y) ** 2 > 14 ** 2 &&
+      lineOfFire(this.terrain, r, at, this.b.weapons[weapon]!) === 'blocked'
+    )
+      return false
+    if (gap <= range ** 2) return true
     if (
       this.b.weapons[weapon]?.subjectToElevation &&
       gap <= (range + 2) ** 2 &&

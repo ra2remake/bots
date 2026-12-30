@@ -3,14 +3,17 @@ import { building } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Briefing } from '../bot.js'
 import { distance, type Front, type TryEntry } from './front.js'
+import { lastOilBudget } from './economy.js'
 import {
   crush,
   loadCrews,
   fortresses,
   defend,
   canFire,
+  guardBarracks,
   protectRefinery,
   holdLine,
+  INTERCEPT_RADIUS,
   staffBunker,
   garrison,
   intercept,
@@ -19,7 +22,7 @@ import {
 } from './defense.js'
 import { rallyInfantry, heroes, navalCommando, reactors } from './missions.js'
 import { expedition, recallTransports } from './islands.js'
-import { fleet } from './fleet.js'
+import { fleet, scoutShore } from './fleet.js'
 import { watchAir, coverApproach, type AirPost } from './perimeter.js'
 import { clearBuildings, focusFire } from './focus.js'
 import { airPressure, radiation } from './siege.js'
@@ -32,6 +35,7 @@ import {
   harass,
   type MineRaid,
   protectMines,
+  sweepBase,
   reinforce,
   supportingAttack,
   waitForPartner,
@@ -211,6 +215,19 @@ export class Campaign {
     f.airPost = this.airPost = watchAir(f, this.airPost)
   }
 
+  // Formation fire and individual fallback fire share a retry budget.
+  // Count a target only once per decision, even with several controllers.
+  recordControl(id: number, tick: number) {
+    const last = this.controlAttempts.get(id)
+    if (last?.tick !== tick && (!last || last.tries < 3))
+      this.controlAttempts.set(id, { tick, tries: (last?.tries ?? 0) + 1 })
+  }
+
+  controlPaused(id: number, tick: number) {
+    const last = this.controlAttempts.get(id)
+    return !!last && last.tries >= 3 && last.tick < tick
+  }
+
   step(f: Front, oil: boolean, rescue: boolean, bridge: Row | undefined, repair: boolean) {
     const { h, tick, my, enemies, units, tag, products, send, queue } = f
     // A disguise may conceal a unit already under someone else's control.
@@ -321,11 +338,14 @@ export class Campaign {
         f.has('factory') &&
         !h.low &&
         !h.queues.structure.length &&
-        h.credits >= 2500 &&
         !my.some((r) => products[r.type]!.producers.includes('naval'))
       ) {
         const dock = f.choices.find((id) => products[id]!.producers.includes('naval'))
-        if (dock && dockReady(dock))
+        // Once two miners can supply the base, a fully funded first
+        // port need not wait for a surplus while other queues spend it.
+        const budget =
+          dock && f.miners.length >= 2 && f.has('proc') ? (h.prices[dock] ?? units[dock]!.cost) : 2500
+        if (dock && h.credits >= budget && dockReady(dock))
           f.plan(h.supply - h.demand + products[dock]!.power < 0 ? f.power : dock)
       }
       // The shipyard still has first call on an island. Use the cash
@@ -353,6 +373,9 @@ export class Campaign {
       if (this.yr && !coastalTech) this.robots.step(f, this.wave)
     }
     if (!rescue) produce(f, this.yr, researching, oil, this.airStrength, request, ferry, dockReady)
+    if (!rescue && !targets.length) scoutShore(f)
+    guardBarracks(f)
+    if (oil) lastOilBudget(f)
     for (const type of queue.values()) send('build:queue', { type })
     aidAllies(f)
     protectRefinery(f)
@@ -395,6 +418,7 @@ export class Campaign {
     const landing = abilities(f, this.strike, this.wave, this.waited)
     fleet(f, targets)
     rocketeers(f)
+    sweepBase(f, targets)
     protectMines(f, this.wave)
     const raid =
       tick >= this.nextHarass &&
@@ -410,15 +434,12 @@ export class Campaign {
     // Keep both a Chronosphere landing and a shielded attack on the front.
     if (landing) for (const id of landing) this.wave.add(id)
     this.march(f, targets)
-    for (const id of f.controlOrders)
-      if (!f.resisted.has(id))
-        this.controlAttempts.set(id, { tick, tries: (this.controlAttempts.get(id)?.tries ?? 0) + 1 })
+    for (const id of f.controlOrders) this.recordControl(id, tick)
     this.assigned.clear()
     for (const id of f.assigned) this.assigned.add(id)
     // The strategy's fallback targeting has no field geometry. Do not
     // let it reinstate a pursuit that was just declined at the rim.
     for (const id of f.unsafeApproach.keys()) this.assigned.add(id)
-    if (f.resisted.size) for (const r of my) if (tag(r.type, 'tether')) this.assigned.add(r.id)
   }
 
   // An accepted entry can still end without a route. Count reissues from
@@ -464,8 +485,23 @@ export class Campaign {
     const groundThreats = threats.filter(
       (r) => units[r.type]!.movement !== 'air' && !r.combat?.missile && !products[r.type]!.marine,
     )
+    // Deployed riflemen can be visible at the edge of a factory's
+    // perimeter but outside holdLine's intercept radius. Keep the normal
+    // eight-vehicle minimum, without recalling every column indefinitely.
+    const outpost =
+      land &&
+      (f.contested || allies) &&
+      groundThreats.length >= 3 &&
+      groundThreats.every(
+        (r) =>
+          r.combat?.deployed &&
+          tag(r.type, 'basic') &&
+          distance(r, home) >= INTERCEPT_RADIUS ** 2 &&
+          !f.attackers.has(r.id),
+      )
     const urgent =
-      groundThreats.length >= 3 || groundThreats.some((r) => f.intruder(r) || distance(r, home) < 9 ** 2)
+      (groundThreats.length >= 3 && !outpost) ||
+      groundThreats.some((r) => f.intruder(r) || distance(r, home) < 9 ** 2)
     const score = (r: Row) => (Math.max(100, units[r.type]!.cost) * r.hp) / r.maxHp
     let defense = 0
     for (const r of f.armedEnemies) if (distance(r, objective) < 18 ** 2) defense += score(r)
@@ -478,8 +514,9 @@ export class Campaign {
     // Keep a reserve during initial deployment or when production
     // can replace losses after the construction yard is destroyed.
     const barracksOnly =
-      f.contested &&
+      land &&
       !f.count('yard') &&
+      !f.mcvs.length &&
       !f.factories &&
       f.has('barracks') &&
       (h.fundsPerPeriod > 0 || h.credits >= 300 || h.queues.infantry.length > 0)
@@ -488,7 +525,11 @@ export class Campaign {
       (f.factories > 0 && (f.mines.length > 0 || h.fundsPerPeriod > 0)) ||
       (f.contested && tick < 1800 && f.mcvs.length > 0)
     const muster =
-      (f.contested || allies || (this.yr && soviet) || (desired > 0 && f.armor.length >= 3)) &&
+      (barracksOnly ||
+        f.contested ||
+        allies ||
+        (this.yr && soviet) ||
+        (desired > 0 && f.armor.length >= 3)) &&
       land &&
       (!!f.count('yard') || canReplace)
     // Count a fresh, local fighting group. A scout car, an empty Fortress, and
@@ -609,8 +650,7 @@ export class Campaign {
     // Keep the original infantry rush and let surviving barracks
     // send a small squad even when no more armour can be built.
     const footPush =
-      f.contested &&
-      (barracksOnly || (rush && strength > defense * ratio)) &&
+      (barracksOnly || (f.contested && rush && strength > defense * ratio)) &&
       reserve.filter((r) => products[r.type]!.group === 'infantry' && units[r.type]!.movement !== 'air')
         .length >= (barracksOnly ? 5 : 9)
     const attack = muster
@@ -622,7 +662,8 @@ export class Campaign {
             (soviet && rhinos >= 5) ||
             strength > defense * Math.max(1.1, ratio) ||
             line.length >= 10)) ||
-        (tick > 24000 &&
+        (!barracksOnly &&
+          tick > 24000 &&
           (finish || broke || (stalled && strength > defense)) &&
           (line.length >= 3 || !f.has('factory')))
       : (!waitForTech && advantage) || finish || broke || (tick > 24000 && strength > 2000)
@@ -634,7 +675,13 @@ export class Campaign {
       tick >= this.nextWave &&
       reserve.length > 0 &&
       (attack || ironPush) &&
-      (ironPush || !muster || finish || broke || stalled || line.length >= desired - (join ? 3 : 0)) &&
+      (footPush ||
+        ironPush ||
+        !muster ||
+        finish ||
+        broke ||
+        stalled ||
+        line.length >= desired - (join ? 3 : 0)) &&
       !urgent &&
       (!muster || !groundThreats.length || line.length >= 8)
     ) {
@@ -647,11 +694,12 @@ export class Campaign {
       this.reservePeak = 0
       this.lastGain = tick
       // Keep a small picket against a third party's engineers and infantry.
-      let hold = !finish && land ? (allies || multiFront ? 3 : f.teammates.length ? 2 : 0) : 0
+      let hold =
+        !finish && land && !barracksOnly ? (allies || multiFront ? 3 : f.teammates.length ? 2 : 0) : 0
       let vehicles =
         multiFront && !finish && line.length >= 5 ? Math.min(2, Math.floor(line.length / 5)) : 0
       for (const r of reserve) {
-        if (muster && allies && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) continue
+        if (muster && allies && !barracksOnly && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) continue
         if (hold && tag(r.type, 'basic') && f.near(r)) {
           hold--
           continue

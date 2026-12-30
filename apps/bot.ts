@@ -19,9 +19,9 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import type { Info, Row, Signal, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
 import { makeRoom, site } from './bots/construction.js'
 import { passage } from './bots/routes.js'
-import { bridgeTask, canDispatch } from './bots/bridges.js'
+import { bridgeTask, canDispatch, repairBudget } from './bots/bridges.js'
 import { emergencySale, oilRecovery } from './bots/economy.js'
-import { occupied } from '@ra2remake/engine/apps/briefing.js'
+import { occupied, placementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '@ra2remake/engine/apps/briefing.js'
 export { briefing } from '@ra2remake/engine/apps/briefing.js'
 export type { Briefing } from '@ra2remake/engine/apps/briefing.js'
@@ -75,6 +75,13 @@ export class Bot {
       changed,
       h.rubble,
     )
+    const clear = (p: Point) => {
+      const at = { x: p.x - Math.floor(box.width / 2), y: p.y - Math.floor(box.height / 2) }
+      return siteClear(b, box, b.units[type]!.movement, at, busy)
+    }
+    // A distant plot can contain previously unseen civilian traffic.
+    // Keep the planned spot if the footprint is still free on arrival.
+    if (this.attempts <= 2 && clear(unit)) return
     const fixed = occupied(
       b,
       rows.filter((r) => building(b.products[r.type]!)),
@@ -85,10 +92,7 @@ export class Bot {
       fixed.has(y * b.width + x),
     )
     for (let radius = 1; radius <= 8; radius++)
-      for (const p of ring(unit, 1, 1, radius)) {
-        const at = { x: p.x - Math.floor(box.width / 2), y: p.y - Math.floor(box.height / 2) }
-        if (reachable(p) && siteClear(b, box, b.units[type]!.movement, at, busy)) return p
-      }
+      for (const p of ring(unit, 1, 1, radius)) if (reachable(p) && clear(p)) return p
     return undefined
   }
   private plan(mcv: string) {
@@ -117,16 +121,16 @@ export class Bot {
     const saved = plans?.get(key)
     if (saved) return saved
     const sites: Point[] = []
-    const blocked = occupied(b, [], b.minerals)
-    for (const p of b.sites)
-      for (const c of footprint(p, b.products[p.type]!)) blocked.add(c.y * b.width + c.x)
+    const blocked = occupied(b, [], b.minerals, this.gaps, b.sites)
+    const roads = placementMask(b, [], [], this.gaps, b.sites)
+    type Plot = { at: Point; score: number; penalty: number }
+    const alternatives = new Map<Point, Plot[]>()
     for (const start of b.starts) {
       if (!crowded(start)) {
         sites.push(start)
         continue
       }
-      let best: Point | undefined,
-        bestScore = Infinity
+      const plots: Plot[] = []
       const groups: Point[] = []
       const candidates = b.minerals
         .filter((p) => dist(start, p) < 8100 && this.connected(movement, start, p))
@@ -135,10 +139,11 @@ export class Bot {
         if (groups.some((p) => dist(p, mineral) < 36)) continue
         if (groups.length === 60) break
         groups.push(mineral)
+        let best: Plot | undefined
         for (const p of ring(mineral, 1, 1, 6)) {
           const score = dist(p, start)
           if (
-            score >= bestScore ||
+            (best && score >= best.score) ||
             !this.connected(movement, start, p) ||
             b.starts.some((q) => dist(p, q) < 196) ||
             sites.some((q) => dist(p, q) < 784)
@@ -157,13 +162,34 @@ export class Bot {
           if (![...footprint(origin, d)].every(valid)) continue
           let penalty = 0
           for (const q of ring(origin, d.width, d.height, 3)) if (!valid(q)) penalty += 45
-          if (score + penalty < bestScore) {
-            best = p
-            bestScore = score + penalty
-          }
+          if (!best || score + penalty < best.score) best = { at: p, score: score + penalty, penalty }
+        }
+        if (best) plots.push(best)
+      }
+      plots.sort((a, c) => a.score - c.score)
+      sites.push(plots[0]?.at ?? start)
+      if (plots.length > 1) alternatives.set(start, plots)
+    }
+    // A mineral patch just across a cliff can cost the whole opening.
+    // Compare roads only for a substantial detour. Keep every other
+    // player's reserved site and the space for follow-up construction.
+    for (const [start, plots] of alternatives) {
+      const car = { ...start, type: mcv }
+      const first = plots[0]!
+      const length = (p: Point) => this.roads.path(car, p, 0, roads)?.length ?? Infinity
+      const drive = length(first.at)
+      if (drive < Math.sqrt(dist(start, first.at)) + 10) continue
+      const i = b.starts.indexOf(start)
+      let limit = Math.min(drive - 10, drive * 0.8)
+      for (const { at, penalty } of plots.slice(1, 13)) {
+        if (penalty > first.penalty + 90 || sites.some((s, j) => i !== j && dist(s, at) < 28 ** 2))
+          continue
+        const travel = length(at)
+        if (Number.isFinite(travel) && travel <= limit) {
+          sites[i] = at
+          limit = travel - 1
         }
       }
-      sites.push(best ?? start)
     }
     plans?.set(key, sites)
     return sites
@@ -398,7 +424,11 @@ export class Bot {
       { products, units } = b
     const force = forces(b, rows)
     const { my, tag: role, has, count } = force
-    const enemy = rows.filter((r) => r.owner && !partners(b.teams, r.owner, player))
+    // Walls survive elimination. They still occupy cells in rows, but must
+    // neither pin the army's last known objective nor reset its search timer.
+    const enemy = rows.filter(
+      (r) => r.owner && !partners(b.teams, r.owner, player) && !force.profile[r.type]!.wall,
+    )
     const send = (type: string, payload: PlayerIntent['payload']) =>
       this.seat.input.submit({ type, payload })
     // Selling frees the controller immediately. Re-query prerequisites
@@ -421,8 +451,15 @@ export class Bot {
     if (tick === 0 && count('mcv') === 1)
       this.bases = this.plan(my.find((u) => role(u.type, 'mcv'))!.type)
     const bases = this.bases ?? b.starts
-    const yard = my.find((u) => force.profile[u.type]!.yard)
-    const home = yard ? middle(yard, b) : (bases[player - 1] ?? my[0])
+    const spawn = bases[player - 1]
+    // Capturing an older yard must not move the home perimeter away
+    // from the barracks, repair crews and vehicle staging area.
+    const isYard = (r: Row) => force.profile[r.type]!.yard
+    const yard =
+      this.campaign && spawn && count('yard') > 1
+        ? my.filter(isYard).sort((a, c) => dist(middle(a, b), spawn) - dist(middle(c, b), spawn))[0]
+        : my.find(isYard)
+    const home = yard ? middle(yard, b) : (spawn ?? my[0])
     if (!home) return
     for (const unit of my)
       if (
@@ -433,7 +470,7 @@ export class Bot {
         if (!yard && this.bases && dist(home, unit) > 0 && this.departure < 3 && tick < 1800) {
           this.departure++
           send('order:move', { entity: unit.id, x: home.x, y: home.y })
-        } else if (!yard && ++this.attempts > 2) {
+        } else if (!yard && (++this.attempts > 2 || (this.departure > 0 && tick < 1800))) {
           // The intended footprint may be occupied or new ore may have grown.
           const dest = this.replacement(unit, rows, h)
           if (dest) {
@@ -442,8 +479,8 @@ export class Bot {
             this.bases = bases.map((p, i) => (i === player - 1 ? dest : p))
             this.departure = 0
             send('order:move', { entity: unit.id, ...dest })
-          }
-          this.attempts = 0
+          } else send('order:deploy', { entity: unit.id })
+          if (dest || this.attempts > 2) this.attempts = 0
         } else send('order:deploy', { entity: unit.id })
       }
     const destinations = bases
@@ -461,7 +498,7 @@ export class Bot {
       if (site) this.objectives.set(r.id, middle(r, b))
       if (inAir(r)) continue
       groundTargets.push(r)
-      if (this.campaign && site && !role(r.type, 'insignificant') && !role(r.type, 'wall')) {
+      if (this.campaign && site && !role(r.type, 'insignificant')) {
         const range = dist(home, r)
         if (range < bestRange) {
           nearest = r
@@ -752,14 +789,18 @@ export class Bot {
         }
       }
     }
+    const budget =
+      this.campaign && huts.length && crew && !engineer && !rescue && !oilMode
+        ? repairBudget(field, crew)
+        : undefined
     if (
       huts.length &&
       (!rescue || (this.campaign && engineer)) &&
       (!this.repair || this.repair.approaching) &&
       (engineer || crew) &&
-      (!this.campaign || (tick >= this.repairAfter && canDispatch(field, !!engineer)))
+      (!this.campaign || (tick >= this.repairAfter && canDispatch(field, !!engineer, !!budget)))
     ) {
-      const task = bridgeTask(field, idleCrew, foot, island, this.repair?.group, route)
+      const task = bridgeTask(field, idleCrew, foot, island, this.repair?.group, route, !!budget)
       if (task) ({ destination, contact, bridgeGroup, engineer } = task)
     }
     if (this.repair?.approaching && !destination) {
@@ -803,10 +844,18 @@ export class Bot {
         send('order:move', { entity: engineer.id, x: destination.x, y: destination.y })
     }
     if (this.campaign) {
+      const emergency = budget && bridgeGroup !== undefined && !engineer
+      if (emergency && budget !== 'training') {
+        if (typeof budget === 'object') {
+          send('build:cancel', { lane: budget.lane })
+          if (budget.sell) field.issue(budget.sell, 'order:sell')
+        }
+        field.plan(crew)
+      }
       this.campaign.step(
         field,
         oilMode,
-        !!rescue || depleted,
+        !!rescue || depleted || !!emergency,
         bridgeGroup !== undefined ? engineer : undefined,
         bridgeGroup !== undefined && !engineer,
       )
@@ -969,7 +1018,7 @@ export class Bot {
     // Attack-move only acquires combatants. Besieging a base requires
     // the same explicit target order a human would give. Use this seat's
     // contacts, never a remembered location or an unseen entity id.
-    const structures = groundTargets.filter((r) => building(products[r.type]!) && !role(r.type, 'wall'))
+    const structures = groundTargets.filter((r) => building(products[r.type]!))
     const hostilePlane = enemy.find(inAir)
     for (const r of military) {
       const order = r.own!.order,

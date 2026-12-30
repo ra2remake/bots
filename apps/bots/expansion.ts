@@ -66,10 +66,79 @@ function yardSite(f: Front, mcv: string, unit?: Row) {
   return undefined
 }
 
+// The yard centre is inside an occupied foundation. A retreat to that
+// cell can leave a miner circling the walls across another truck's route.
+function retreatMiner(f: Front, r: Row, exposed: ReturnType<typeof groundFire>) {
+  const key = (p: Point) => p.y * f.b.width + p.x
+  const traffic = f.roads.vehicleObstacles().copy()
+  for (const unit of f.rows) {
+    if (unit === r || unit.combat?.moving || f.units[unit.type]!.movement === 'air') continue
+    traffic.add(key(unit))
+  }
+  const path = f.roads.path(r, f.home, 5, traffic)
+  if (!path) return false
+  for (let i = path.length - 1; i >= 0; i--) {
+    const p = path[i]!
+    if (distance(r, p) < 4 || distance(p, f.home) > 8 ** 2 || f.blocked().has(key(p)) || exposed(p))
+      continue
+    f.blocked().add(key(p))
+    f.move(r, p)
+    return true
+  }
+  return false
+}
+
+// An empty gather mission can outlive all ore in automatic scan range.
+// Send one idle miner at a time, checking the actual road around cliffs.
+function seekDistantOre(f: Front) {
+  if (f.tick % 450 || !f.h.fields.length || (f.h.harvested && f.h.credits >= 1200)) return
+  const depot = f.refineries.some((r) => f.truckDepot(r.type) && f.ready(r))
+  const mine = f.mines.find((r) => {
+    const m = r.own?.status?.mission
+    return (
+      (f.profile[r.type]!.slaveMine || depot) &&
+      f.ready(r) &&
+      !f.assigned.has(r.id) &&
+      r.own?.order.kind === 'idle' &&
+      !r.own.status?.cargo &&
+      !r.combat?.working &&
+      m?.kind === 'gather' &&
+      !m.target &&
+      !m.returning
+    )
+  })
+  if (!mine) return
+  const mode = f.units[mine.type]!.movement
+  const truck = f.profile[mine.type]!.miner
+  // Standard trucks search a 48-cell square radius. Let them choose
+  // locally while any connected field remains inside that scan.
+  if (
+    truck &&
+    f.h.fields.some(
+      (p) => Math.max(Math.abs(p.x - mine.x), Math.abs(p.y - mine.y)) < 48 && f.connected(mode, mine, p),
+    )
+  )
+    return
+  const safe = groundFire(f)
+  const patches = deposits(f).filter(
+    ({ at, known, covered }) =>
+      known && (truck || !covered) && f.connected(mode, mine, at) && !safe(at, 2),
+  )
+  const merit = (p: (typeof patches)[number]) => distance(mine, p.at) - Math.min(500, p.value * 5)
+  for (const { at } of patches.sort((a, b) => merit(a) - merit(b)).slice(0, 4)) {
+    if (distance(mine, at) <= 16 ** 2) return
+    const path = f.roads.path(mine, at, truck ? 0 : 3)
+    if (!path?.length || path.some((p) => safe(p))) continue
+    f.issue(mine, 'order:harvest', { x: at.x, y: at.y })
+    return
+  }
+}
+
 // Automatic gathering reselects the closest ore even if an enemy column
 // just reached it. Divert empty trucks to different, safe live deposits and
 // bank partial loads before retreating (Chrono Miners return instantly).
 export function divertMiners(f: Front) {
+  seekDistantOre(f)
   if (!f.enemies.length) return
   const trucks = f.mines.filter((r) => f.profile[r.type]!.miner && f.ready(r) && !f.assigned.has(r.id))
   if (!trucks.length) return
@@ -123,10 +192,7 @@ export function divertMiners(f: Front) {
         }
         if (f.tag(e.type, 'tank') && gap <= range + 1) tanks++
       }
-      if (tanks >= 2) {
-        f.move(r, f.home)
-        continue
-      }
+      if (tanks >= 2 && retreatMiner(f, r, exposed)) continue
     }
     // A safe destination is already an escape route. Redirecting again
     // because the truck is still under fire can alternate two nearby tiles.
@@ -154,7 +220,8 @@ export function divertMiners(f: Front) {
     if (best) {
       claimed.add(best.y * f.b.width + best.x)
       f.issue(r, 'order:harvest', { x: best.x, y: best.y })
-    } else if (!short && danger && !exposed(f.home) && distance(r, f.home) > 12 ** 2) f.move(r, f.home)
+    } else if (!short && danger && !exposed(f.home) && distance(r, f.home) > 12 ** 2)
+      retreatMiner(f, r, exposed)
   }
 }
 
