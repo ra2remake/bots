@@ -3,7 +3,7 @@ import { building } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Briefing } from '../bot.js'
 import { distance, type Front, type TryEntry } from './front.js'
-import { lastOilBudget } from './economy.js'
+import { remainingBudget } from './economy.js'
 import {
   crush,
   loadCrews,
@@ -17,13 +17,14 @@ import {
   staffBunker,
   garrison,
   intercept,
+  coverAir,
   respond,
   rocketeers,
 } from './defense.js'
 import { rallyInfantry, heroes, navalCommando, reactors } from './missions.js'
 import { expedition, recallTransports } from './islands.js'
 import { fleet, scoutShore } from './fleet.js'
-import { watchAir, coverApproach, type AirPost } from './perimeter.js'
+import { watchAir, coverApproach, seekAirCover, type AirPost } from './perimeter.js'
 import { clearBuildings, focusFire } from './focus.js'
 import { airPressure, radiation } from './siege.js'
 import { approachLane, columnAdvance, columnSize, multipleRivals, regroupAtTurn } from './column.js'
@@ -68,6 +69,9 @@ export class Campaign {
   private mineRaid: MineRaid | undefined
   private reservePeak = 0
   private lastGain = 0
+  private harvested = 0
+  private deliveryAt = 0
+  private receipts: { at: number; total: number; sustained: boolean } | undefined
   private lastLane: { x: number; y: number } | undefined
   private readonly chasing = new Map<number, number>()
   private readonly controlAttempts = new Map<number, { tick: number; tries: number }>()
@@ -101,6 +105,9 @@ export class Campaign {
       ...(this.mineRaid && { mineRaid: { ...this.mineRaid, ids: [...this.mineRaid.ids] } }),
       reservePeak: this.reservePeak,
       lastGain: this.lastGain,
+      harvested: this.harvested,
+      deliveryAt: this.deliveryAt,
+      ...(this.receipts && { receipts: { ...this.receipts } }),
       lastLane: this.lastLane ? [this.lastLane.x, this.lastLane.y] : null,
       chasing: [...this.chasing],
       ...(this.controlAttempts.size && {
@@ -158,6 +165,18 @@ export class Campaign {
     }
     this.reservePeak = integer(raw.reservePeak ?? 0, 'reservePeak')
     this.lastGain = integer(raw.lastGain ?? 0, 'lastGain')
+    this.harvested = integer(raw.harvested ?? 0, 'harvested')
+    this.deliveryAt = integer(raw.deliveryAt ?? 0, 'deliveryAt')
+    const receipts = raw.receipts
+    this.receipts = undefined
+    if (receipts != null) {
+      check(record(receipts) && typeof receipts.sustained === 'boolean', 'INVALID_RECEIPTS')
+      this.receipts = {
+        at: integer(receipts.at, 'statement tick'),
+        total: integer(receipts.total, 'income'),
+        sustained: receipts.sustained,
+      }
+    }
     const lane = raw.lastLane
     check(lane == null || Array.isArray(lane), 'INVALID_LANE')
     this.lastLane =
@@ -372,10 +391,23 @@ export class Campaign {
       reinforce(f, this.wave)
       if (this.yr && !coastalTech) this.robots.step(f, this.wave)
     }
-    if (!rescue) produce(f, this.yr, researching, oil, this.airStrength, request, ferry, dockReady)
+    if (h.harvested !== this.harvested) {
+      this.harvested = h.harvested
+      this.deliveryAt = tick
+    }
+    // Count deposits, not credits from selling buildings or cancelling jobs.
+    const prev = this.receipts
+    if (!prev || tick - prev.at >= 3600) {
+      const total = h.harvested + h.passiveIncome
+      this.receipts = { at: tick, total, sustained: !!prev && total - prev.total >= tick - prev.at }
+    }
+    const sustained = !!this.receipts?.sustained && tick - this.deliveryAt <= 1350
+    if (!rescue)
+      produce(f, this.yr, researching, oil, this.airStrength, request, ferry, dockReady, sustained)
     if (!rescue && !targets.length) scoutShore(f)
     guardBarracks(f)
-    if (oil) lastOilBudget(f)
+    if (oil || (!rescue && !repair && this.harvested && tick - this.deliveryAt >= 3600))
+      remainingBudget(f, oil)
     for (const type of queue.values()) send('build:queue', { type })
     aidAllies(f)
     protectRefinery(f)
@@ -404,9 +436,11 @@ export class Campaign {
         send('order:harvest', { entity: r.id })
     }
     rallyInfantry(f, targets)
+    seekAirCover(f)
     crush(f)
     heroes(f, targets, this.wave)
     intercept(f)
+    coverAir(f)
     loadCrews(f, tryEntry)
     const fallout = radiation(f)
     airPressure(f, targets, fallout)

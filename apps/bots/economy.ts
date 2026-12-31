@@ -21,12 +21,12 @@ type Economy = ReturnType<typeof economy>
 
 // A satellite can reveal an entire continent of ore. Only count resources
 // that can actually feed a local drop-off, and stop at a modest threshold.
-export function abundantOre(f: Front, depots: Row[]) {
+export function abundantOre(f: Front, depots: Row[], minimum = 80) {
   let amount = 0
   for (const p of f.h.fields) {
     if (!depots.some((r) => distance(r, p) <= 22 ** 2 && f.connected('track', r, p))) continue
     amount += p.amount * (p.kind === 'gem' ? 2 : 1)
-    if (amount >= 80) return true
+    if (amount >= minimum) return true
   }
   return false
 }
@@ -140,12 +140,25 @@ export function oilRecovery(f: Front) {
   f.plan(buy)
   return true
 }
-// With the last derrick gone in an oil-only game, there is no next delivery.
-// Combine stranded payments, keeping the orders nearest to completion first.
-// Reserve their remaining costs before accepting new plans from other lanes.
-export function lastOilBudget(f: Front) {
+// After the last derrick or a prolonged halt in deliveries, pool stranded
+// payments. Keep the orders nearest completion and reserve their remaining
+// costs before accepting plans from other lanes. A satellite may still
+// reveal ore on the far side of the map, out of reach of every truck.
+export function remainingBudget(f: Front, oil: boolean) {
   const { h, queue, products } = f
-  if (h.fundsPerPeriod || !h.passiveIncome) return
+  if (h.fundsPerPeriod || (oil && !h.passiveIncome)) return
+  if (!oil) {
+    // A replacement already planned for a busy line has its own refund
+    // (for example, a flak track under bomber attack).
+    if (
+      h.credits >= 1500 ||
+      f.miners.some((r) => r.own?.status?.cargo || r.combat?.moving) ||
+      [...queue.keys()].some((lane) => h.queues[lane].length)
+    )
+      return
+    const sites = [f.home, ...f.refineries, ...f.miners]
+    if (h.fields.some((p) => sites.some((r) => distance(p, r) <= 36 ** 2))) return
+  }
   const jobs = Object.entries(h.queues).flatMap(([lane, items]) => {
     const job = items[0]
     if (!job || job.work >= products[job.type]!.time * 1000 || job.paused) return []
@@ -175,9 +188,15 @@ export function recycle(f: Front, e: Economy) {
     f.threats.length
   )
     return
-  // One drop-off normally serves an ore district. Retain a second
-  // unloading queue only for a large fleet, even with a cash surplus.
-  const keep = e.miners.length >= 6 ? 2 : 1
+  // Conventional trucks drive onto the ramp and turn before unloading.
+  // With five trucks a second bay pays for its lost sale proceeds if
+  // there is still a load of ore per truck and power for both depots.
+  const busy =
+    e.miners.length === 5 &&
+    !f.h.low &&
+    e.miners.every((u) => !f.tag(u.type, 'chrono')) &&
+    abundantOre(f, e.refineries, 200)
+  const keep = busy || e.miners.length >= 6 ? 2 : 1
   if (e.refineries.length <= keep) return
   const cost = (r: Row) => {
     const center = f.center(r)

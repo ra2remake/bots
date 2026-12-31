@@ -1,6 +1,6 @@
 import { driveable, footprint, partners, repairBay, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front } from './front.js'
+import { distance, elevation, type Front } from './front.js'
 import { groundFire } from './geography.js'
 import { portUnderFire } from './fleet.js'
 
@@ -61,7 +61,20 @@ function reachesBay(f: Front, r: Row, dock: Row) {
   const blocked = f.roads.vehicleObstacles().copy()
   for (const p of footprint(dock, d)) if (driveable(dock, d, p)) blocked.delete(p.y * f.b.width + p.x)
   blocked.delete(bay.y * f.b.width + bay.x)
-  return !!f.roads.path(r, bay, 0, blocked)
+  if (!f.roads.path(r, bay, 0, blocked)) return false
+
+  // leaveDepot sends the repaired vehicle out the front. It cannot
+  // drive back through the bay once its service mission has ended.
+  const area = f.roads.zones(f.units[r.type]!.movement).at
+  const home = area(r)
+  if (!home) return true
+  for (const y of [bay.y, bay.y - 1, bay.y + 1]) {
+    const at = { x: dock.x + d.width, y }
+    if (Math.abs(elevation(f.b, at) - elevation(f.b, dock)) > 1) continue
+    const exit = area(at)
+    if (exit) return exit === home
+  }
+  return false
 }
 
 // A repair IFV is both a transport and a weapons platform to the rest of
@@ -189,10 +202,26 @@ export function service(f: Front, rescue: boolean) {
       near(r) &&
       connected(units[r.type]!.movement, r, car),
   )
-  if (!crew && (!f.find('infantry', 'engineer') || h.credits < (sustained ? 250 : needed ? 600 : 2100)))
+  // A fresh engineer still walking out of the barracks cannot receive
+  // an entry order yet. Let it clear the door before buying another.
+  const exiting =
+    !crew &&
+    my.some(
+      (r) =>
+        tag(r.type, 'engineer') &&
+        !assigned.has(r.id) &&
+        r.own?.status?.mission?.kind === 'exit' &&
+        near(r) &&
+        connected(units[r.type]!.movement, r, car),
+    )
+  if (
+    !crew &&
+    !exiting &&
+    (!f.find('infantry', 'engineer') || h.credits < (sustained ? 250 : needed ? 600 : 2100))
+  )
     return
   assigned.add(car.id)
   if (!f.idle(car)) issue(car, 'order:stop')
   if (crew) issue(crew, 'order:enter', { target: car.id })
-  else f.plan(f.find('infantry', 'engineer'))
+  else if (!exiting) f.plan(f.find('infantry', 'engineer'))
 }

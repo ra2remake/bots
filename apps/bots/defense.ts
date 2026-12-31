@@ -447,6 +447,21 @@ export function respond(f: Front, chasing: Map<number, number>) {
       )
       .sort((a, b) => distance(a, victim) - distance(b, victim))
     const committed = [...chasing.values()].filter((id) => id === victim.id).length
+    // A shot at an isolated picket can otherwise lure the last tank
+    // half a map away. A repair IFV cannot provide covering fire.
+    const lone = squad.length === 1 && !committed && squad[0]
+    if (
+      lone &&
+      !f.near(site) &&
+      !f.near(victim) &&
+      (products[site.type]!.group === 'defense' || tag(site.type, 'tech-site')) &&
+      units[lone.type]!.movement !== 'air' &&
+      f.armed(victim) &&
+      !f.intruder(victim) &&
+      distance(lone, victim) > 14 ** 2 &&
+      !f.force.some((u) => u !== lone && distance(u, victim) <= 10 ** 2 && canFire(f, u, victim))
+    )
+      continue
     for (const r of squad.slice(0, Math.max(0, 4 - committed))) {
       chasing.set(r.id, victim.id)
       assigned.add(r.id)
@@ -503,6 +518,24 @@ export function intercept(f: Front) {
   const contacts = enemies
     .filter((r) => (distance(home, r) < 36 ** 2 || f.attackers.has(r.id)) && !r.combat?.shield)
     .sort((a, b) => distance(home, a) - distance(home, b))
+  if (f.types.has('dron')) {
+    for (const r of f.force) {
+      if (r.type !== 'dron' || assigned.has(r.id) || r.own!.status?.mission?.kind === 'enter') continue
+      const controller = contacts.find(
+        (e) =>
+          (e.type === 'mind' || e.type === 'tele') &&
+          distance(home, e) <= 26 ** 2 &&
+          distance(r, e) <= 20 ** 2 &&
+          canFire(f, r, e) &&
+          f.connected(units.dron!.movement, r, e),
+      )
+      if (!controller) continue
+      assigned.add(r.id)
+      const order = r.own!.order
+      if (order.kind !== 'attack' || order.target !== controller.id)
+        issue(r, 'order:attack', { target: controller.id })
+    }
+  }
   const bomber = contacts.find((r) => tag(r.type, 'bomber') && units[r.type]!.movement === 'air')
   const artillery =
     f.siegeFleet[0] ?? contacts.find((r) => tag(r.type, 'artillery') && tag(r.type, 'manual-fire'))
@@ -739,6 +772,41 @@ export function garrison(f: Front) {
   }
 }
 
+// A ground focus order can override automatic AA. Reserve the gun for
+// aircraft already inside its firing sphere, never for a distant pursuit.
+export function coverAir(f: Front) {
+  const contacts = f.armedEnemies.filter(
+    (r) =>
+      f.units[r.type]!.movement === 'air' &&
+      !r.combat?.parked &&
+      !r.combat?.deployed &&
+      !r.combat?.missile &&
+      !f.tag(r.type, 'recon-plane') &&
+      (!f.tag(r.type, 'transport') || !!r.combat?.passengers),
+  )
+  if (!contacts.length) return
+  for (const r of f.force) {
+    const { airRange } = f.profile[r.type]!
+    const state = r.own!
+    const order = state.order
+    if (
+      !airRange ||
+      f.assigned.has(r.id) ||
+      f.units[r.type]!.movement === 'air' ||
+      f.products[r.type]!.group === 'naval' ||
+      state.status?.mission ||
+      (f.tag(r.type, 'ifv') && r.combat?.passengers) ||
+      (order.kind !== 'attack' && order.kind !== 'idle')
+    )
+      continue
+    const target = contacts.find((e) => airReach(f.b, r, e, airRange * CELL, true) && canFire(f, r, e))
+    if (!target) continue
+    f.assigned.add(r.id)
+    if (order.kind !== 'attack' || order.target !== target.id)
+      f.issue(r, 'order:attack', { target: target.id })
+  }
+}
+
 export function crush(f: Front) {
   const { tag, units, products } = f
   for (const r of f.armor) {
@@ -930,6 +998,7 @@ export function canFire(f: Front, r: Row, victim: Row, allowReposition = false) 
     if (
       gun.mode === 'control' &&
       (f.resisted.has(victim.id) ||
+        victim.combat?.construction?.reverse ||
         victim.combat?.controlled ||
         r.combat?.controlled ||
         (v.immune &&

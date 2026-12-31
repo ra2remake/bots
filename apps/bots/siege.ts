@@ -228,6 +228,25 @@ export function counterBattery(f: Front) {
           distance(r, f.home) < 38 ** 2 &&
           distance(r.combat.moving, f.home) < distance(r, f.home))),
   )
+  // A Mastermind can turn the first defending Rhinos against their
+  // replacements. A single Terror Drone can reach it without being taken.
+  if (
+    h.faction === 'soviet' &&
+    choices.includes('dron') &&
+    !f.types.get('dron') &&
+    f.armedEnemies.some(
+      (p) =>
+        (p.type === 'mind' || p.type === 'tele') &&
+        !p.combat?.attached &&
+        !p.combat?.shield &&
+        !p.combat?.phasing &&
+        !p.combat?.lifted &&
+        distance(p, f.home) <= 26 ** 2 &&
+        f.connected(units.dron!.movement, f.home, p),
+    )
+  ) {
+    plan('dron')
+  }
   if (!incoming.length) return
   const { covered } = airDefenses(f)
   const open = incoming.some((p) => !covered(p))

@@ -216,7 +216,23 @@ export function abilities(f: Front, strike: StrikeGroup, wave: Set<number>, wait
       continue
     }
     if (special === 'scan') {
-      if (!h.satellite && !f.visible(objective)) cast(objective)
+      if (h.satellite || f.visible(objective)) continue
+      // Search points near a clipped corner may be inside the bounding
+      // rectangle but outside the playable diamond. Recon planes cannot
+      // fly to such a cell. Photograph the nearest unseen air cell instead.
+      const flyable = (p: Point) => {
+        const tile = f.b.tiles[p.y]?.[p.x]
+        return tile && f.b.terrain[tile]?.air
+      }
+      if (!f.tag(r.type, 'recon-airfield') || flyable(objective)) cast(objective)
+      else
+        for (let n = 1; n <= 4; n++) {
+          const at = [...ring(objective, 1, 1, n)].find((p) => flyable(p) && !f.visible(p))
+          if (at) {
+            cast(at)
+            break
+          }
+        }
       continue
     }
     if (special === 'airdrop') {

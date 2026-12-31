@@ -425,7 +425,7 @@ function factoryAccess(f: Front, type: string) {
     if (box.producers.includes('vehicle')) {
       const at = vehicleOutlet(f, r, movement)
       if (at) gates.push(at)
-    } else if (d.wallRange && (box.producers.includes('infantry') || box.provides.includes('cloner'))) {
+    } else if (box.producers.includes('infantry') || box.provides.includes('cloner')) {
       // The vats deliver a copy through a barracks door without owning
       // an infantry queue. Keep a way out even while the door is empty.
       const at = outlet(r, box)
@@ -434,6 +434,7 @@ function factoryAccess(f: Front, type: string) {
     if (d.wallRange && box.unload) gates.push({ x: r.x + box.unload.x + 1, y: r.y + box.unload.y })
   }
   const factory = d.producers.includes('vehicle')
+  const barracks = d.producers.includes('infantry') || d.provides.includes('cloner')
   if (d.producers.includes('naval') && !gates.length) return
   const fixed = f.foundations()
   const radius = 14
@@ -456,6 +457,7 @@ function factoryAccess(f: Front, type: string) {
   const active = gates.filter((at) => open(at))
   return (site: Point, spans?: ReadonlySet<number>, field?: Point) => {
     if (splitsRoad(f, type, site, movement, ramps, spans)) return Infinity
+    let penalty = 0
     for (const gate of active) {
       if (
         site.x > gate.x + radius + d.wallRange ||
@@ -464,7 +466,13 @@ function factoryAccess(f: Front, type: string) {
         site.y + d.height + d.wallRange <= gate.y - radius
       )
         continue
-      if (!open(gate, site, spans)) return Infinity
+      if (!open(gate, site, spans)) {
+        // A satellite or lab can close the pocket beyond the reserved
+        // doorway just as a wall can. Infantry have alternate exits, so
+        // retain a cramped non-wall plot when it is the only legal one.
+        if (!gate.foot || d.wallRange) return Infinity
+        penalty = 600
+      }
     }
     // Even a Chrono Miner needs a way out after teleporting to unload.
     // For distant ore, at least require a way out of the local area.
@@ -474,10 +482,10 @@ function factoryAccess(f: Front, type: string) {
       const close = distance(ramp, field) <= radius ** 2
       if (!open(ramp, site, undefined, close ? field : undefined)) return 600
     }
-    const at = factory && outlet(site, d)
+    const at = (factory || barracks) && outlet(site, d)
     // Small islands may not have a 14-tile route anywhere. A side exit
     // there is still preferable to cancelling every new factory.
-    return at && !open(at, site) ? 600 : 0
+    return at && !open({ ...at, foot: barracks }, site) ? 600 : penalty
   }
 }
 

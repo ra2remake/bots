@@ -323,7 +323,10 @@ export function protectMines(f: Front, wave: ReadonlySet<number>) {
             r.hp * 2 >= r.maxHp &&
             (tag(r.type, 'tank') || ['mgtk', 'ytnk', 'ttnk'].includes(r.type)) &&
             distance(r, mine) < (attackers.length ? 34 : 23) ** 2 &&
-            f.connected(f.units[r.type]!.movement, r, mine),
+            f.connected(f.units[r.type]!.movement, r, mine) &&
+            // A guard trapped behind the base's own buildings cannot
+            // cover a distant miner. Keep the post for a reachable escort.
+            !!f.roads.approach(r, mine, 7),
         )
         .sort((a, b) => distance(a, mine) - distance(b, mine))
       for (const r of escorts.slice(

@@ -90,6 +90,74 @@ export function mobileAA(f: Front, r: Row) {
   )
 }
 
+// A repair IFV can follow a column but cannot cover it against air.
+// Pull a damaged straggler back under a working battery before a crush
+// or a ground focus order sends it farther into the open.
+export function seekAirCover(f: Front) {
+  if (f.h.low || !f.armor.length) return
+  const aircraft = f.armedEnemies.filter(
+    (e) =>
+      f.units[e.type]!.movement === 'air' &&
+      !e.combat?.parked &&
+      !e.combat?.deployed &&
+      !e.combat?.missile &&
+      !f.tag(e.type, 'transport') &&
+      f.profile[e.type]!.range,
+  )
+  if (!aircraft.length) return
+  for (const r of f.armor) {
+    const order = r.own!.order
+    if (
+      f.assigned.has(r.id) ||
+      r.combat?.deployed ||
+      r.combat?.shield ||
+      (f.near(r) && order.kind !== 'move') ||
+      r.hp * 10 > r.maxHp * 7 ||
+      f.profile[r.type]!.airRange ||
+      f.repairCar(r) ||
+      !aircraft.some((e) => distance(r, e) <= (f.profile[e.type]!.range + 4) ** 2) ||
+      f.armor.some((u) => u !== r && !f.repairCar(u) && distance(u, r) <= 10 ** 2)
+    )
+      continue
+    const battery = f.my
+      .filter(
+        (s) =>
+          f.products[s.type]!.group === 'defense' &&
+          f.profile[s.type]!.airRange &&
+          f.ready(s) &&
+          distance(s, r) <= 36 ** 2 &&
+          distance(s, f.home) < distance(r, f.home) &&
+          f.connected(f.units[r.type]!.movement, r, s),
+      )
+      .sort((a, b) => distance(r, a) - distance(r, b))[0]
+    if (!battery || distance(r, battery) <= (f.profile[battery.type]!.airRange - 2) ** 2) continue
+    // Entering the base perimeter is not enough. Finish the retreat
+    // before an enemy escort tempts the vehicle to turn back.
+    if (
+      order.kind === 'move' &&
+      !r.own!.status?.pathBlocked &&
+      distance(order.destination, battery) <= 6 ** 2
+    ) {
+      f.assigned.add(r.id)
+      continue
+    }
+    if (f.near(r)) continue
+    const d = f.products[battery.type]!
+    const at = [...ring(battery, d.width, d.height, 2)]
+      .filter((p) => {
+        const key = p.y * f.b.width + p.x
+        return (
+          !f.driveways().has(key) &&
+          !f.roads.bridgeLanes.has(key) &&
+          !f.blocked().has(key) &&
+          f.connected(f.units[r.type]!.movement, r, p)
+        )
+      })
+      .sort((a, b) => distance(r, a) - distance(r, b))[0]
+    if (at) f.move(r, at)
+  }
+}
+
 // A packed infantry cell can strand an otherwise close guard behind
 // the yard. Test each movement class once, sharing the local flood fill.
 function approaches(f: Front, post: Point) {

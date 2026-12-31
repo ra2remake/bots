@@ -378,7 +378,12 @@ export class StrikeGroup {
     this.follow(f)
     // A well-funded factory can fill a whole 3x3, but a fresh column
     // needs time to train and park before the charge is ready.
-    const assemble = f.h.credits >= 10000 ? 3600 : 2400
+    const tank = f.find('vehicle', 'tank')
+    // An affluent factory can start a replacement a production cycle
+    // earlier. Otherwise a fresh ninth tank often rolls out just after
+    // the eight waiting vehicles have left.
+    const cycle = tank ? Math.min(900, f.products[tank]!.time) : 0
+    const assemble = f.h.credits >= 10000 ? 3600 + cycle : 2400
     const casters = f.my.filter((r) => {
       const d = f.products[r.type]!
       return (
@@ -447,7 +452,6 @@ export class StrikeGroup {
           r.hp * 2 >= r.maxHp,
       )
       .sort((a, b) => Number(f.tag(b.type, 'tank')) - Number(f.tag(a.type, 'tank')) || a.id - b.id)
-    const tank = f.find('vehicle', 'tank')
     // Keep the last few vehicle slots for the drop even on an island.
     if (
       rows.length < cap &&

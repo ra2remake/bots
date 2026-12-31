@@ -135,7 +135,7 @@ export function validMatchup(
   )
 }
 // Aircraft can be vertically out of reach even at zero horizontal distance.
-export function airReach(b: Briefing, r: Row, target: Row, range: number) {
+export function airReach(b: Briefing, r: Row, target: Row, range: number, stationary = false) {
   const missile = target.combat?.missile
   if (
     missile &&
@@ -147,10 +147,10 @@ export function airReach(b: Briefing, r: Row, target: Row, range: number) {
   const vertical = 100 * (height(target) - height(r))
   // A rocket will be gone before a ground unit can chase it. Include
   // its horizontal offset and altitude when checking the firing sphere.
-  if (missile)
+  if (missile || stationary)
     return (
-      ((target.x + (missile.dx ?? 0) - r.x) * CELL) ** 2 +
-        ((target.y + (missile.dy ?? 0) - r.y) * CELL) ** 2 +
+      ((target.x + (missile?.dx ?? 0) - r.x) * CELL) ** 2 +
+        ((target.y + (missile?.dy ?? 0) - r.y) * CELL) ** 2 +
         vertical ** 2 <=
       range ** 2
     )

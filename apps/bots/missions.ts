@@ -329,13 +329,30 @@ function plantingRoute(f: Front, r: Row, goal: Row): Point | false | undefined {
   if (!charge || !building(d) || f.tag(goal.type, 'c4-proof')) return
   const near = nearest(r, goal, d)
   const reach = f.b.guns[charge]!.range / CELL
-  if (distance(r, near) <= reach ** 2 || f.roads.approach(r, near, reach)) return
-  const area = f.roads.zones(f.units[r.type]!.movement).at
+  if (distance(r, near) <= reach ** 2) return
+  // A permanent gap in the wall is not a usable C4 approach while
+  // defenders occupy it or the narrow lane leading into it. Do not
+  // reserve passing troops or change the shared vehicle route cache.
+  const guards = f.enemies.filter(
+    (v) =>
+      !v.under &&
+      !v.combat?.moving &&
+      !v.combat?.lifted &&
+      !v.combat?.leaping &&
+      !building(f.products[v.type]!) &&
+      f.units[v.type]!.movement !== 'air' &&
+      distance(v, nearest(v, goal, d)) <= 6 ** 2,
+  )
+  if (!guards.length && f.roads.approach(r, near, reach)) return
+  const blocked = guards.length ? f.foundations().copy() : undefined
+  if (blocked) for (const v of guards) blocked.add(v.y * f.b.width + v.x)
+  const area = f.roads.zones(f.units[r.type]!.movement, blocked).at
   const from = area(r)
   if (!from) return
   let entry: Point | false = false
   for (const p of ring(goal, d.width, d.height, 1)) {
     if (area(p) !== from || f.foundations().has(p.y * f.b.width + p.x)) continue
+    if (distance(p, near) <= reach ** 2) return
     if (!entry || distance(r, p) < distance(r, entry)) entry = p
   }
   return entry
@@ -379,33 +396,37 @@ export function heroes(f: Front, targets: Row[], wave: ReadonlySet<number>) {
     }
     const priority = (a: Row, b: Row) =>
       strategicValue(f, b) - strategicValue(f, a) || distance(a, r) - distance(b, r)
+    // A high bank is out of the line of fire under a bridge. Rank it
+    // against low targets before choosing an exit, or the commando
+    // will turn back towards the low bank on every crossing.
+    const crossing = r.under && r.type === 'tany'
     let entry: Point | false | undefined
+    let exit: Point | undefined
     const target =
       (!psy && nearby) ||
       targets
-        .filter(reachable)
+        .filter((p) => crossing || reachable(p))
         .sort(priority)
         .find((goal) => {
+          if (crossing && !reachable(goal)) {
+            const d = f.products[goal.type]!
+            const charge = f.b.guns[f.products[r.type]!.demolition]
+            if (!charge || !building(d)) return false
+            const path = f.roads.path(r, nearest(r, goal, d), charge.range / CELL, f.foundations())
+            const bank = path?.find((p) => !p.under)
+            const { under: _, ...outside } = r
+            if (!bank || !canFire(f, { ...outside, ...bank }, goal)) return false
+            exit = bank
+            return true
+          }
           entry = plantingRoute(f, r, goal)
           return entry !== false
         }) ||
       nearby
-    if (!target) {
-      // The deck blocks a direct attack on the high bank. Keep the same
-      // objective ranking on both sides when leaving the underpass.
-      if (r.under && r.type === 'tany' && f.idle(r)) {
-        const charge = f.b.guns[f.products[r.type]!.demolition]
-        const { under: _, ...outside } = r
-        for (const goal of targets.slice().sort(priority)) {
-          const d = f.products[goal.type]!
-          if (!charge || !building(d)) continue
-          const path = f.roads.path(r, nearest(r, goal, d), charge.range / CELL, f.foundations())
-          const exit = path?.find((p) => !p.under)
-          if (!exit || !canFire(f, { ...outside, ...exit }, goal)) continue
-          f.move(r, exit)
-          break
-        }
-      }
+    if (!target) continue
+    if (exit) {
+      if (f.idle(r)) f.move(r, exit)
+      else f.assigned.add(r.id)
       continue
     }
     // A short walk to a valuable building can still cross a defended

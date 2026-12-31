@@ -132,6 +132,7 @@ export function produce(
   request: Requests,
   ferry: boolean,
   dockReady: (id: string) => boolean,
+  sustained: boolean,
 ) {
   const {
     tag,
@@ -203,8 +204,26 @@ export function produce(
   // Prefer the bonus vehicle and retire only genuine surplus docks after
   // rollout. A locked yard, an unattractive refund or a missing bonus
   // still permits a truck order. Never count a slave mine as a free truck.
-  // Stock rules refund only 300 on a bonus refinery. The small premium
-  // buys a full tank production slot, it is not a cash saving.
+  // A stock Industrial Plant discounts both ways of buying a miner.
+  // Selling the refinery still costs 300 more than buying a truck, and
+  // keeps the vehicle queue available. Require ore and a screen before
+  // extending this investment beyond the initial three trucks.
+  const growIndustry =
+    yr &&
+    soviet &&
+    tech &&
+    has('discount') &&
+    land &&
+    !oil &&
+    !h.low &&
+    !danger &&
+    !bombardment &&
+    workers >= 3 &&
+    workers < 5 &&
+    e.miners.length === workers &&
+    armor.length >= (workers === 4 ? 5 : workers) &&
+    stock >= (workers === 4 ? 900 : 400) &&
+    abundantOre(f, e.refineries, (workers + 1) * 80)
   const bonusMine =
     refinery &&
     miner &&
@@ -216,7 +235,8 @@ export function produce(
         ((units[refinery]!.cost - units[miner]!.cost) * (f.b.refund ?? 50)) / 100) <=
       (h.prices[miner] ?? units[miner]!.cost) + 0.5 * (units[find('vehicle', 'tank') ?? '']?.cost ?? 800)
   const expandFleet = growAllied || (soviet && f.starts.length > 1 && tech)
-  const fleetGoal = growAllied && distantDuel && tech && armor.length >= 3 ? 6 : expandFleet ? 4 : 3
+  const fleetGoal =
+    growAllied && distantDuel && tech && armor.length >= 3 ? 6 : growIndustry ? 5 : expandFleet ? 4 : 3
   const investMine =
     bonusMine &&
     !researching &&
@@ -261,13 +281,40 @@ export function produce(
   const support = superweapon(soviet ? 'shield' : yuri ? 'mutate' : 'teleport')
   const strike = superweapon(soviet ? 'strike' : allies ? 'storm' : 'control')
   const safe = !danger && !h.low && income && (force.length >= 5 || !land)
+  // When fighting alone, leave enough cash to replace tanks. An allied
+  // column can start funding the Curtain earlier. Use the match lineup since
+  // nearby allied units can leave our sight at any time.
+  const team = f.b.teams?.[f.info.player]
+  const ironColumn =
+    yr &&
+    soviet &&
+    tech &&
+    workers >= 4 &&
+    armor.length >= 5 &&
+    !bombardment &&
+    !!team &&
+    Object.entries(f.b.teams ?? {}).some(
+      ([player, id]) => id === team && Number(player) !== f.info.player,
+    )
   const wantSupport =
     support &&
     safe &&
-    stock >= 2700 &&
+    stock >= (ironColumn ? 1500 : 2700) &&
     (soviet || (yuri ? rich : armor.length >= 2 || (!land && factories && rich)))
   const earlySupport = wantSupport && allies && tech && rich && (workers >= 2 || oil || stock >= 11000)
-  const wantStrike = strike && safe && stock >= 6500 && !wantSupport
+  // In a long exchange the active queues can absorb every delivery.
+  // With steady recent income and a full screen we can pay in instalments
+  // rather than waiting for 6500 idle credits. Never borrow under siege.
+  const strongIncome =
+    sustained &&
+    tick >= 30000 &&
+    tech &&
+    factories &&
+    workers >= 3 &&
+    armor.length >= 6 &&
+    !bombardment &&
+    !post
+  const wantStrike = strike && safe && stock >= (strongIncome ? 1500 : 6500) && !wantSupport
   const satellite =
     allies &&
     tech &&
@@ -476,7 +523,7 @@ export function produce(
       (stock >= 850 || (stock >= 350 && armor.some((r) => r.hp * 4 < r.maxHp * 3))) &&
       (!yr || tech) &&
       (!soviet || count('tank') >= 4)
-    if (investMine && workers < 3) next = refinery
+    if (investMine && (workers < 3 || growIndustry)) next = refinery
     else if (catchUp && (yuri || !miner) && workers < 2) next = refinery
     else if (maintenance && find('structure', 'depot')) next = find('structure', 'depot')
     else if (investMine) next = refinery
@@ -657,6 +704,17 @@ export function produce(
     }
   }
   if (catchUp && (!air || airCover) && miner && !bonusMine) {
+    // Two Slave Miners can fund a cheap screen. Queuing a third in the
+    // only factory before any armour can tie it up through the first raid.
+    if (
+      yuri &&
+      land &&
+      workers === 2 &&
+      !armor.length &&
+      tick < 15000 &&
+      stock < (h.prices[miner] ?? units[miner]!.cost)
+    )
+      plan(tank ?? screen)
     if (
       !addingRefinery &&
       (distantDuel || workers === 1 || !armor.length || armor.length >= 2 || stock >= 1400)
@@ -1041,7 +1099,30 @@ export function produce(
     )
       plan('schp')
   }
-  if (yr && land && soviet && tank && numbers(tank) < 5) plan(tank)
+  // Keep the first Rhino attack fast. In a sustained fight a factory
+  // replacing the fifth Rhino every time may never build a heavy tank.
+  // Do not feed that investment to a visible mind-control screen.
+  const reinforceHeavy =
+    yr &&
+    land &&
+    soviet &&
+    tech &&
+    tick >= 12000 &&
+    workers >= 3 &&
+    numbers(tank) >= 3 &&
+    stock >= 450 &&
+    !danger &&
+    !bombardment
+  const control =
+    reinforceHeavy &&
+    f.armedEnemies.some(
+      (r) =>
+        tag(r.type, 'tether') &&
+        !r.combat?.shield &&
+        (distance(r, f.home) < 30 ** 2 || distance(r, f.objective) < 24 ** 2),
+    )
+  if (control && radar && !numbers(siege) && !numbers('schp')) plan(siege)
+  if (yr && land && soviet && tank && numbers(tank) < 5 && !reinforceHeavy) plan(tank)
   // A half-paid Apocalypse can occupy the factory through an entire
   // counterattack. Keep the quicker replacement when under pressure.
   if (
@@ -1049,13 +1130,14 @@ export function produce(
     land &&
     soviet &&
     tech &&
-    numbers(tank) >= 4 &&
+    (numbers(tank) >= 4 || reinforceHeavy) &&
+    !control &&
     (stock >= 900 ||
       (!armouredAttack &&
         !f.armedEnemies.some(
           (r) => (r.type === 'sref' || r.type === 'bfrt') && distance(r, f.home) <= 38 ** 2,
         ))) &&
-    !numbers('apoc') &&
+    numbers('apoc') < (reinforceHeavy ? Math.min(3, Math.floor(numbers(tank) / 3)) : 1) &&
     choices.includes('apoc')
   )
     plan('apoc')

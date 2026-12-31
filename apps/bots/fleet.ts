@@ -98,6 +98,20 @@ function bombard(f: Front, ship: Row, targets: Row[], hostile: Row[], radius: nu
       if (canFire(f, ship, r) && zones.at(r) === origin) return r
       continue
     }
+    // A submarine can vanish or briefly lose its weapons while lifted.
+    // Keep sailing to a safe firing cell even when its escort disappears.
+    // Alternating attack and move cancels a slow ship's turn every scan.
+    if (order.kind === 'move' && !ship.own!.status?.pathBlocked) {
+      const at = order.destination
+      const reach = distance(at, nearest(at, r, f.products[r.type]!))
+      if (
+        reach >= minimum ** 2 &&
+        reach <= radius ** 2 &&
+        zones.at(at) === origin &&
+        !guards.some((e) => distance(at, e) < 9 ** 2)
+      )
+        return null
+    }
     // Stay on the outer edge of the firing circle. An attack order by
     // itself might pick a much closer tile inside a hostile escort screen.
     for (const cells of firingCells(f, zones, origin, r, radius, minimum)) {

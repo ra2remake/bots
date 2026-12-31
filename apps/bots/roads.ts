@@ -280,10 +280,10 @@ export class Roads {
     // Shore infantry can fire downhill, but cannot chase a warship
     // out to sea. Test for a firing position before peeling them off.
     const group = products[r.type]!.group
-    if (
-      units[r.type]!.movement === 'air' ||
-      (group !== 'vehicle' && !(group === 'infantry' && products[target.type]!.marine))
-    )
+    const unit = units[r.type]!
+    if (unit.movement === 'air' || (group !== 'vehicle' && group !== 'infantry')) return true
+    const shore = group === 'infantry' && products[target.type]!.marine
+    if (group === 'infantry' && !shore && !(unit.movement === 'foot' && unit.tags.includes('basic')))
       return true
     const range = this.b.guns[weapon]!.range / CELL
     const at = nearest(r, target, products[target.type]!)
@@ -307,6 +307,9 @@ export class Roads {
       elevation(this.b, r) - elevation(this.b, at) >= 4
     )
       return true
+    // A survivor stranded by a wall can still shoot across it. Only
+    // require an accessible firing cell when the target is out of range.
+    if (group === 'infantry' && !shore) return !this.zones('foot').at(r) || !!this.approach(r, at, range)
     const key = r.id + ':' + target.id + ':' + range
     const saved = this.shots.get(key)
     if (saved !== undefined) return saved

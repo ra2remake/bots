@@ -463,13 +463,39 @@ function blockedExit(f: Front, blocked: Row[], waiting: Row[], infantry: Row[]) 
         if (waiting.length >= 3 && waiting.includes(r)) return true
         return robot && f.byExit(r)
       })
-  if (!recruits.length && !f.count('spy') && !f.count('ifv')) return
+  // A miner can keep the gather mission forever after a field runs out.
+  // Only consider an empty truck with no destination at the head of an
+  // actual queue. Vehicles behind it may still be retrying their moves.
+  const idleTrucks = !blocked.length
+    ? []
+    : f.miners.filter((r) => {
+        const m = r.own!.status?.mission
+        return (
+          f.profile[r.type]!.miner &&
+          !f.profile[r.type]!.slaveMine &&
+          !r.combat?.working &&
+          !r.combat?.moving &&
+          !r.own!.status?.cargo &&
+          r.own!.order.kind === 'idle' &&
+          m?.kind === 'gather' &&
+          !m.target &&
+          !m.returning &&
+          blocked.some((v) => distance(v, r) <= 2) &&
+          f.armor.filter((v) => !v.combat?.moving && distance(v, r) <= 5 ** 2).length >= 3
+        )
+      })
+  if (!recruits.length && !f.count('spy') && !f.count('ifv') && !idleTrucks.length) return
   for (const guard of f.my) {
-    if (!f.idle(guard) || f.assigned.has(guard.id)) continue
+    const truck = idleTrucks.includes(guard)
+    if ((!truck && !f.idle(guard)) || f.assigned.has(guard.id)) continue
     const specialist = f.tag(guard.type, 'spy') || f.repairCar(guard)
-    if (!specialist && !f.armor.includes(guard)) continue
+    if (!truck && !specialist && !f.armor.includes(guard)) continue
     const queue =
-      infantry.length && f.repairCar(guard) ? [...blocked, ...infantry] : specialist ? blocked : recruits
+      infantry.length && f.repairCar(guard)
+        ? [...blocked, ...infantry]
+        : specialist || truck
+          ? blocked
+          : recruits
     for (const unit of queue) {
       const movement = f.units[unit.type]!.movement
       if (
@@ -615,7 +641,7 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
       !f.refineries.some((a) => distance(r, nearest(r, a, f.products[a.type]!)) <= 2)
     if (
       !f.ready(r) ||
-      (r !== oncoming && !waitingForDock && !f.idle(r)) ||
+      (r !== oncoming && r !== exit?.guard && !waitingForDock && !f.idle(r)) ||
       // A stranded attack wave can occupy every cell between the
       // barracks and the hut. Active orders still keep their priority.
       ((wave.has(r.id) || waiting.includes(r)) &&
