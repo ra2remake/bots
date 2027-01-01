@@ -4,14 +4,12 @@ import { check, integer, record } from '@ra2remake/engine/packages/contracts/dat
 import type { Json } from '@ra2remake/engine/packages/contracts/data.js'
 import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol.js'
 import { Bot } from '../bot.js'
-import { airReach, validMatchup } from './front.js'
+import { airReach, sectorCandidates, validMatchup } from './front.js'
 import type { BotSeat, Briefing } from '../bot.js'
 
-// Work exclusively from this seat's contacts. Expanded foundations are
-// inserted in observation order so distant enemies can be culled without
-// changing a tie or how reservations affect the next friendly attacker.
-function nearbyTargets(b: Briefing, enemies: Row[], force: readonly Row[]) {
-  const size = 8
+// Score this seat's contacts once. Keep ties and damage reservations
+// in observation order when selecting a target for each attacker.
+function nearbyTargets(b: Briefing, enemies: Row[]) {
   const targets = enemies
     .filter((r) => !r.combat?.shield && !r.combat?.phasing)
     .map((target) => {
@@ -44,33 +42,7 @@ function nearbyTargets(b: Briefing, enemies: Row[], force: readonly Row[]) {
         bottom: target.y + t.height - 1,
       }
     })
-  if (targets.length * force.length < 16384) return (_r: Row) => targets
-  const columns = Math.ceil(b.width / size)
-  // A portable rifle need not scan the extra ring used by long-range
-  // artillery. Build each range only if the army actually uses it.
-  function index(radius: number) {
-    // Only sectors containing our units will be queried. Append to those
-    // sectors in the original target order so ties still select the same row.
-    const bins: (typeof targets | undefined)[] = Array(columns * Math.ceil(b.tiles.length / size))
-    for (const r of force) bins[Math.floor(r.y / size) * columns + Math.floor(r.x / size)] ??= []
-    for (const item of targets) {
-      const left = Math.max(0, Math.floor((item.target.x - radius) / size))
-      const right = Math.min(columns - 1, Math.floor((item.right + radius) / size))
-      const top = Math.max(0, Math.floor((item.target.y - radius) / size))
-      const bottom = Math.floor((item.bottom + radius) / size)
-      for (let y = top; y <= bottom; y++)
-        for (let x = left; x <= right; x++) {
-          const key = y * columns + x
-          bins[key]?.push(item)
-        }
-    }
-    return bins
-  }
-  let short: ReturnType<typeof index> | undefined, long: ReturnType<typeof index> | undefined
-  return (r: Row, range: number) => {
-    const bins = range <= 12 ? (short ??= index(12)) : (long ??= index(20))
-    return bins[Math.floor(r.y / size) * columns + Math.floor(r.x / size)] ?? []
-  }
+  return sectorCandidates(b.products, targets, (item) => item.target)
 }
 
 // Keep the generalist's logistics, bridge repair, exploration and recovery.
@@ -278,7 +250,7 @@ export class Vanguard {
     const { units, products, guns, weapons } = this.b
     const managed = new Set<number>()
     const reserved = new Map<number, number>()
-    const near = nearbyTargets(this.b, enemies, my)
+    const near = nearbyTargets(this.b, enemies)
     for (const r of my) {
       const d = products[r.type]!,
         u = units[r.type]!,
@@ -313,13 +285,13 @@ export class Vanguard {
       )
       for (const item of near(r, reach)) {
         const { target, t, v, air } = item
-        if (!validMatchup(this.b, r, target, bridgeDamage)) continue
-        if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !target.combat?.surfaced)
-          continue
         const dx = Math.max(0, target.x - r.x, r.x - item.right)
         const dy = Math.max(0, target.y - r.y, r.y - item.bottom)
         const squared = dx * dx + dy * dy
         if (squared > reach * reach) continue
+        if (d.waterTarget === 'surface' && v.tags.includes('submerged') && !target.combat?.surfaced)
+          continue
+        if (!validMatchup(this.b, r, target, bridgeDamage)) continue
         const distance = Math.sqrt(squared)
         const id = air ? anti : magnet && building(t) ? d.secondary : primary
         if (!id || !(air ? weapons[id]?.air : weapons[id]?.ground)) continue

@@ -3,7 +3,8 @@ import {
   ring,
   CELL,
   partners,
-  regions,
+  type regions,
+  localRegions,
   rampTurns,
 } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Info, Row, Point, Lane } from '@ra2remake/engine/modules/tactics/api.js'
@@ -14,6 +15,37 @@ import type { Strategy } from './roster.js'
 import type { Roads } from './roads.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+
+// A column often sees whole bases on the other side of the map. Share
+// a conservative shortlist between nearby shooters. Keep the original
+// order, including tied targets and buildings straddling the boundary.
+export function sectorCandidates<T>(
+  products: Briefing['products'],
+  targets: readonly T[],
+  row: (t: T) => Row,
+) {
+  const sectors = new Map<string, T[]>()
+  const side = 16,
+    step = 8
+  return (from: Point, reach: number) => {
+    if (targets.length < 24) return targets
+    const x = Math.floor(from.x / side) * side
+    const y = Math.floor(from.y / side) * side
+    const pad = Math.ceil(reach / step) * step
+    const key = x + '/' + y + '/' + pad
+    let local = sectors.get(key)
+    if (!local) {
+      local = targets.filter((t) => {
+        const r = row(t)
+        if (r.x >= x + side + pad || r.y >= y + side + pad) return false
+        const d = products[r.type]!
+        return r.x + d.width - 1 >= x - pad && r.y + d.height - 1 >= y - pad
+      })
+      sectors.set(key, local)
+    }
+    return local
+  }
+}
 
 // Only use this for the briefing's original neutral sites. A map can
 // give a regular faction war factory to the neutral house.
@@ -233,17 +265,7 @@ export function localAreas(
   radius: number,
   blocked: (x: number, y: number) => boolean,
 ) {
-  const left = Math.max(0, from.x - radius),
-    top = Math.max(0, from.y - radius)
-  const crop = (rows: readonly string[]) =>
-    rows.slice(top, from.y + radius + 1).map((row) => row.slice(left, from.x + radius + 1))
-  const tiles = crop(b.tiles)
-  const width = tiles[0]!.length
-  const obstacles = new Set<number>()
-  for (let y = 0; y < tiles.length; y++)
-    for (let x = 0; x < width; x++) if (blocked(left + x, top + y)) obstacles.add(y * width + x)
-  const local = regions(tiles, b.terrain, b.levels && crop(b.levels), movement, b.diagonal, obstacles)
-  return (p: Point) => local.at({ x: p.x - left, y: p.y - top })
+  return localRegions(b.tiles, b.terrain, b.levels, movement, b.diagonal, from, radius, blocked)
 }
 
 export function localReach(...args: Parameters<typeof localAreas>) {
@@ -733,12 +755,13 @@ export function front(
     }
     return traffic
   }
-  const byExit = (r: Row) =>
-    my.find((u) => {
-      const d = products[u.type]!
-      const at = d.producers.includes('vehicle') && outlet(u, d)
-      return at && distance(r, at) < 3 ** 2
-    })
+  // Every idle vehicle tests the same small set of doors.
+  const exits = producers.flatMap((u) => {
+    const d = products[u.type]!
+    const at = d.producers.includes('vehicle') && outlet(u, d)
+    return at ? [at] : []
+  })
+  const byExit = (r: Row) => exits.some((at) => distance(r, at) < 3 ** 2)
   const stagingRadius = 7
   const clearingExit = (r: Row, dest: Point) =>
     Math.max(Math.abs(dest.x - home.x), Math.abs(dest.y - home.y)) === stagingRadius && !!byExit(r)

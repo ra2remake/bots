@@ -3,7 +3,7 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import { building, CELL, partners, staticRegions } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Lane, Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { Bot } from '../bot.js'
-import { validMatchup } from './front.js'
+import { sectorCandidates, validMatchup } from './front.js'
 import type { BotSeat, Briefing } from '../bot.js'
 
 const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
@@ -292,6 +292,7 @@ export class Marshal {
   ) {
     const { units, products, guns, weapons } = this.b
     const handled = new Set<number>()
+    const candidates = sectorCandidates(products, enemy, (r) => r)
     for (const r of army) {
       const { order, status } = r.own!,
         d = products[r.type]!
@@ -314,10 +315,11 @@ export class Marshal {
       let best: Row | undefined,
         score = Infinity,
         nearest = Infinity
-      for (const victim of enemy) {
+      const reach = range + 3,
+        minimum = weapons[primary]!.minimum / CELL
+      for (const victim of candidates(r, reach)) {
         if (
           victim.combat?.shield ||
-          !validMatchup(this.b, r, victim, bridgeDamage) ||
           victim.combat?.lifted ||
           victim.combat?.landing ||
           (units[victim.type]!.movement === 'air' && !victim.combat?.parked)
@@ -327,7 +329,8 @@ export class Marshal {
         const dx = Math.max(0, victim.x - r.x, r.x - victim.x - box.width + 1)
         const dy = Math.max(0, victim.y - r.y, r.y - victim.y - box.height + 1)
         const dist = dx * dx + dy * dy
-        if (dist > (range + 3) ** 2 || dist < (weapons[primary]!.minimum / CELL) ** 2) continue
+        if (dist > reach ** 2 || dist < minimum ** 2) continue
+        if (!validMatchup(this.b, r, victim, bridgeDamage)) continue
         if (this.staff.campaign && !this.staff.roads.pursue(r, victim, primary)) continue
         const target = units[victim.type]!
         if (d.waterTarget === 'surface' && target.tags.includes('submerged') && !victim.combat?.surfaced)

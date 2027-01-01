@@ -485,6 +485,9 @@ function blockedExit(f: Front, blocked: Row[], waiting: Row[], infantry: Row[]) 
         )
       })
   if (!recruits.length && !f.count('spy') && !f.count('ifv') && !idleTrucks.length) return
+  // Many guards can be within eight cells of the same blocked exit.
+  // Keep the original scan order but survey each recruit's traffic once.
+  const lanes = new Map<Row, { traffic: ReturnType<Front['parkedTraffic']>; clear?: boolean }>()
   for (const guard of f.my) {
     const truck = idleTrucks.includes(guard)
     if ((!truck && !f.idle(guard)) || f.assigned.has(guard.id)) continue
@@ -506,9 +509,13 @@ function blockedExit(f: Front, blocked: Row[], waiting: Row[], infantry: Row[]) 
         (specialist && movement !== 'track' && movement !== 'foot')
       )
         continue
-      const parked = specialist && movement !== 'foot' ? undefined : f.parkedTraffic(unit)
-      parked?.delete(guard.y * f.b.width + guard.x)
-      const fixed = parked ?? f.roads.vehicleObstacles()
+      const useTraffic = !specialist || movement === 'foot'
+      let lane = useTraffic ? lanes.get(unit) : undefined
+      if (useTraffic && !lane) lanes.set(unit, (lane = { traffic: f.parkedTraffic(unit) }))
+      const fixed = lane?.traffic ?? f.roads.vehicleObstacles()
+      const freed = lane ? guard.y * f.b.width + guard.x : -1
+      const occupied = fixed.has(freed)
+      if (occupied && lane?.clear) continue
       const rim = [...ring(unit, 1, 1, 8)]
       const open = (at?: Point) =>
         rim.some(
@@ -517,10 +524,15 @@ function blockedExit(f: Front, blocked: Row[], waiting: Row[], infantry: Row[]) 
             unit,
             movement,
             8,
-            (x, y) => (x === at?.x && y === at.y) || fixed.has(y * f.b.width + x),
+            (x, y) =>
+              (x === at?.x && y === at.y) ||
+              (y * f.b.width + x !== freed && fixed.has(y * f.b.width + x)),
           ),
         )
-      if (!open(guard) && open()) return { guard, open }
+      // If the guard already occupies the cell, adding it back restores
+      // exactly the same baseline for every other guard in this lane.
+      const clear = occupied && lane ? (lane.clear ??= open(guard)) : open(guard)
+      if (!clear && open()) return { guard, open }
     }
   }
   return undefined

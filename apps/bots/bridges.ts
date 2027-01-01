@@ -202,7 +202,7 @@ function selectBridge(
 ) {
   const { b, rows, products } = f
   const key = (p: Point) => p.y * b.width + p.x
-  const area = route && workers.length ? f.roads.zones(foot).at : undefined
+  let area: ((p: Point) => number) | undefined
   let traffic: ReturnType<Front['layout']> | undefined
   let gate: { wall: Row; worker: Row } | undefined
   let best = Infinity,
@@ -234,35 +234,43 @@ function selectBridge(
       // still be walkable in one file. Prefer repairing from this bank.
       const stalled = worker?.own?.status?.pathBlocked
       const order = worker?.own?.order
-      const walk =
-        worker &&
-        area &&
-        (stalled || workers.length > 1 || gap > 24 ** 2 || group !== undefined) &&
-        f.connected(foot, worker, hut)
-          ? f.roads.path(worker, hut, 1.5, f.foundations())
-          : undefined
-      const crossing = walk?.some((p) => b.bridges[key(p)]?.group === hut.group)
-      // A crew behind a line of parked tanks can be closer on paper.
-      // Prefer an engineer with room to start, including on a retry.
-      let clear = 0
-      if (walk && (workers.length > 1 || stalled)) {
-        traffic ??= f.layout(f.rows, true)
-        while (clear < 8 && clear < walk.length && !traffic.has(key(walk[clear]!))) clear++
-      }
-      const wait = walk && workers.length > 1 ? Math.max(0, Math.min(6, walk.length) - clear) : 0
-      const cost = walk ? (walk.length + (crossing ? 8 : 0) + wait * 2) ** 2 : 0
+      let walk: Point[] | null | undefined,
+        clear = 0,
+        cost: number | undefined
       for (const at of ring(hut, box.width, box.height)) {
         const d = distance(at, from)
-        if (d + cost >= best || d > reach ** 2 || !f.connected(foot, from, at)) continue
+        if (d + (cost ?? 0) >= best || d > reach ** 2 || !f.connected(foot, from, at)) continue
         if (route && f.foundations().has(key(at))) continue
         const via = route ? route(from, at, worker) : at
         if (!via) continue
+        if (worker && route) area ??= f.roads.zones(foot).at
         if (worker && area && (!area(at) || area(worker) !== area(at))) {
           if (!gate && !task) {
             const wall = bridgeGate(f, worker, at)
             if (wall) gate = { wall, worker }
           }
           continue
+        }
+        // Most distant huts have no safe entrance on this bank. Only
+        // price the full walk once a candidate can actually use it.
+        if (cost === undefined) {
+          walk =
+            worker &&
+            route &&
+            (stalled || workers.length > 1 || gap > 24 ** 2 || group !== undefined) &&
+            f.connected(foot, worker, hut)
+              ? f.roads.path(worker, hut, 1.5, f.foundations())
+              : undefined
+          const crossing = walk?.some((p) => b.bridges[key(p)]?.group === hut.group)
+          // A crew behind a line of parked tanks can be closer on paper.
+          // Prefer an engineer with room to start, including on a retry.
+          if (walk && (workers.length > 1 || stalled)) {
+            traffic ??= f.layout(f.rows, true)
+            while (clear < 8 && clear < walk.length && !traffic.has(key(walk[clear]!))) clear++
+          }
+          const wait = walk && workers.length > 1 ? Math.max(0, Math.min(6, walk.length) - clear) : 0
+          cost = walk ? (walk.length + (crossing ? 8 : 0) + wait * 2) ** 2 : 0
+          if (d + cost >= best) continue
         }
         // A temporary obstruction near the far end can prevent any
         // progress out of the base. Finish one clear leg, then retry.

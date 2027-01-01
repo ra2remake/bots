@@ -72,8 +72,15 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
   const order = boat?.own?.order
   const from = boat?.combat?.passengers ? boat : home
   const claimed = boat?.combat?.passengers && f.teammates.length ? alliedLandings(f, boat) : undefined
-  let best: Landing | undefined,
-    cost = Infinity
+  // Rank cheap candidates first. A valid landing on a more attractive
+  // island rules out every remaining detour and shoreline search. Stable
+  // ties retain the map's site order.
+  const candidates: {
+    site: (typeof b.sites)[number]
+    target: Row | undefined
+    crew: Row | undefined
+    score: number
+  }[] = []
   for (const site of b.sites) {
     const d = products[site.type]!
     if (!claimable(d) || claimed?.has(site) || connected('foot', home, site)) continue
@@ -101,13 +108,19 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
             : d.special || f.profile[site.type]!.factory
               ? 2
               : 1)
-    if (score >= cost) continue
     if (
       (target?.owner &&
         ((!f.tag(target.type, 'tech-site') && !f.profile[target.type]!.factory) ||
           partners(b.teams, f.info.player, target.owner))) ||
-      (!target && f.visible(site)) ||
-      f.enemies.some((e) => f.armed(e) && distance(site, e) < 10 ** 2) ||
+      (!target && f.visible(site))
+    )
+      continue
+    candidates.push({ site, target, crew, score })
+  }
+  for (const { site, target, crew } of candidates.sort((a, b) => a.score - b.score)) {
+    const d = products[site.type]!
+    if (
+      f.armedEnemies.some((e) => distance(site, e) < 10 ** 2) ||
       f.teammates.some((r) => f.tag(r.type, 'engineer') && distance(r, site) < 6 ** 2)
     )
       continue
@@ -115,26 +128,21 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
     if (coast.some((p) => connected('foot', home, p))) continue
     // Leave a second dry cell for the passenger. A hovercraft can enter
     // the island, but a unit disembarking in open water would be stranded.
-    const shore = [...coast, ...ring(site, d.width, d.height, 2)]
-      .filter(
-        (p) =>
-          (coast.includes(p) || coast.some((q) => connected('foot', p, q))) &&
-          !f.foundations().has(p.y * b.width + p.x) &&
-          (crew || exitOpen(f, p, site, d)) &&
-          (crew || air || connected('hover', home, p)),
-      )
-      .sort(
-        (a, b) =>
-          Number(coast.includes(b)) - Number(coast.includes(a)) ||
-          distance(crew ?? home, a) - distance(crew ?? home, b),
-      )
-      .find((p) => (crew ? passage(f, 'foot')(crew, p, crew) : route(from, p, boat)))
-    if (shore) {
-      cost = score
-      best = { site, shore, target }
-    }
+    const walk = crew && passage(f, 'foot')
+    const byDistance = (a: Point, b: Point) => distance(crew ?? home, a) - distance(crew ?? home, b)
+    const suitable = (p: Point) =>
+      !f.foundations().has(p.y * b.width + p.x) &&
+      (crew || air || connected('hover', home, p)) &&
+      (crew || exitOpen(f, p, site, d)) &&
+      (walk ? walk(crew, p, crew) : route(from, p, boat))
+    const shore =
+      coast.sort(byDistance).find(suitable) ??
+      [...ring(site, d.width, d.height, 2)]
+        .sort(byDistance)
+        .find((p) => coast.some((q) => connected('foot', p, q)) && suitable(p))
+    if (shore) return { site, shore, target }
   }
-  return best
+  return undefined
 }
 
 // On a narrow shore the tile used to disembark may be on the wrong

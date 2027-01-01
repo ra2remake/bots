@@ -1,6 +1,6 @@
 import { building, CELL, nearest, ring } from '@ra2remake/engine/modules/tactics/api.js'
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
-import { distance, type Front } from './front.js'
+import { distance, sectorCandidates, type Front } from './front.js'
 import { canFire } from './defense.js'
 
 const towers = new Set(['gtgcan', 'atesla', 'tesla', 'yapsyt', 'nabnkr'])
@@ -114,6 +114,8 @@ export function clearBuildings(f: Front) {
     targets.unshift(joint)
     reinforceGuards(f, joint)
   }
+  const candidates = sectorCandidates(f.products, targets, (r) => r)
+  const ids = new Set(targets.map((e) => e.id))
   for (const r of f.my) {
     const d = f.products[r.type]!,
       state = r.own!
@@ -138,21 +140,20 @@ export function clearBuildings(f: Front) {
     )
       continue
     const order = state.order
-    if (order.kind !== 'idle' && (order.kind !== 'attack' || !targets.some((e) => e.id === order.target)))
-      continue
+    if (order.kind !== 'idle' && (order.kind !== 'attack' || !ids.has(order.target))) continue
     const range =
       r.combat?.deployed && d.alternate ? f.b.guns[d.alternate]!.range / CELL : f.profile[r.type]!.range
     if (!range) continue
     const from = fixed ? f.center(r) : r
     const reachable = (e: Row) =>
       distance(from, nearest(from, e, f.products[e.type]!)) <= range ** 2 && canFire(f, r, e)
-    const best = targets.find((e) => !protectedSites.has(e.id) && reachable(e))
+    const best = candidates(from, range).find((e) => !protectedSites.has(e.id) && reachable(e))
     if (!best) continue
     // Keep guard acquisition active as troops are about to enter
     // range. An explicit order against a runner would follow it away.
     const danger = f.threats.some(
       (e) =>
-        !targets.includes(e) &&
+        !ids.has(e.id) &&
         distance(from, nearest(from, e, f.products[e.type]!)) <=
           (range + (building(f.products[e.type]!) || e.combat?.deployed ? 0 : 1.5)) ** 2 &&
         canFire(f, r, e),
@@ -252,6 +253,7 @@ export function focusFire(f: Front, chasing: Map<number, number>) {
         prisms.map((t) => t.r),
       )
     : undefined
+  const candidates = sectorCandidates(f.products, targets, (t) => t.r)
   const line: { unit: Row; options: typeof targets }[] = []
   for (const unit of f.force) {
     const { type, id } = unit
@@ -281,8 +283,10 @@ export function focusFire(f: Front, chasing: Map<number, number>) {
         : undefined
     const options: typeof targets = []
     let top = 0
-    for (const t of targets) {
-      const counter = pursuit?.get(id) === t.r.id
+    const intercept = pursuit?.get(id)
+    const limit = range + margin + (!home && !deployed ? 1.5 : 0)
+    for (const t of candidates(unit, intercept === undefined ? limit : Math.max(limit, 20))) {
+      const counter = intercept === t.r.id
       const tier = t.tier + (preferred === t.box.group ? 10 : counter ? 0.5 : 0)
       if (tier < top) continue
       // A moving target can cross the edge of the engagement radius
@@ -326,9 +330,12 @@ export function focusFire(f: Front, chasing: Map<number, number>) {
   const strength = (t: (typeof targets)[number]) =>
     3 * Math.min(4, t.support) + Math.min(3, t.committed) * 2 + Math.min(3, t.approaching)
   for (const { unit, options } of line) {
-    const best = options.sort(
-      (a, b) => strength(b) - strength(a) || a.r.hp - b.r.hp || a.r.id - b.r.id,
-    )[0]!
+    let best = options[0]!
+    for (let i = 1; i < options.length; i++) {
+      const other = options[i]!
+      if ((strength(other) - strength(best) || best.r.hp - other.r.hp || best.r.id - other.r.id) > 0)
+        best = other
+    }
     const aim = best.r
     if (pursuit?.get(unit.id) === aim.id && f.near(unit)) chasing.set(unit.id, aim.id)
     f.assigned.add(unit.id)

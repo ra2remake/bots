@@ -90,11 +90,19 @@ export function passage(
     const dx = b.x - a.x,
       dy = b.y - a.y
     const length = dx * dx + dy * dy
+    const left = Math.min(a.x, b.x),
+      top = Math.min(a.y, b.y),
+      right = Math.max(a.x, b.x),
+      bottom = Math.max(a.y, b.y)
     let first: Hazard | undefined,
       best = Infinity
     if (!zones) cache.set(f, (zones = hazards(f, air, walking)))
     for (const zone of zones) {
       const { at } = zone
+      // Skip distant guns before computing segment projections. A base
+      // can also have a transit margin of up to ten cells.
+      const pad = zone.radius + (zone.base ? 10 : 0)
+      if (at.x < left - pad || at.x > right + pad || at.y < top - pad || at.y > bottom + pad) continue
       // Hovercraft often have to skirt terrain on the way to a landing.
       // Leave room for that deviation near an enemy starting position.
       const buffer = movement === 'hover' && zone.radius >= 16 ? 10 : 4
