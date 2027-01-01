@@ -1,4 +1,6 @@
 import { Campaign } from './bots/campaign.js'
+import { mapPlan } from './bots/map-plans/atlas.js'
+import { firstYard } from './bots/map-plans/opening.js'
 import { Roads } from './bots/roads.js'
 import { claimable, front, forces, localReach, sightIndex } from './bots/front.js'
 import type { Strategy } from './bots/roster.js'
@@ -448,8 +450,25 @@ export class Bot {
     }
     const mask = sightIndex(info.visible, b.width * b.tiles.length)
     this.observeBridges(h, mask, my, previous)
-    if (tick === 0 && count('mcv') === 1)
-      this.bases = this.plan(my.find((u) => role(u.type, 'mcv'))!.type)
+    if (tick === 0 && count('mcv') === 1) {
+      const car = my.find((u) => role(u.type, 'mcv'))!
+      this.bases = this.plan(car.type)
+      const plan = mapPlan(b, this.style, player)
+      const at = firstYard(b, plan, car, rows, h.credits, (p) =>
+        this.connected(units[car.type]!.movement, car, p),
+      )
+      if (at) {
+        // Land Rush pads can shift in short-handed games. A point on
+        // the same island can still require a trip around several cliffs.
+        if (
+          !plan?.settle ||
+          !dist(car, at) ||
+          (this.roads.path(car, at, 0, placementMask(b, [], [], this.gaps, b.sites))?.length ??
+            Infinity) <= 85
+        )
+          this.bases = this.bases.map((p, i) => (i === player - 1 ? at : p))
+      }
+    }
     const bases = this.bases ?? b.starts
     const spawn = bases[player - 1]
     // Capturing an older yard must not move the home perimeter away

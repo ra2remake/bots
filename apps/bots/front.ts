@@ -12,6 +12,7 @@ import type { PlayerIntent } from '@ra2remake/engine/packages/contracts/protocol
 import { placementMask, type PlacementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
+import { mapPlan } from './map-plans/atlas.js'
 import type { Roads } from './roads.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
@@ -825,8 +826,16 @@ export function front(
       move(r, dest)
     }
   }
+  const opening = mapPlan(b, style, info.player)
+  // A pre-deployed yard, or an MCV forced to stop well short of its
+  // destination, needs the local economy instead of the remote markers.
+  const planForHome = opening?.settle && distance(home, opening.settle) > 8 ** 2 ? undefined : opening
   return {
     b,
+    mapPlan: planForHome,
+    // Cover the first refineries and opening shipyards before releasing
+    // the infantry reserve. Recheck the land connection after bridge losses.
+    landSquad: land && tick >= 6000 ? planForHome?.landSquad : undefined,
     sides,
     yard: yards.find((r) => distance(center(r), home) === 0) ?? yards[0],
     power,

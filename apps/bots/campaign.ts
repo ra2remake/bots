@@ -51,6 +51,7 @@ import { industry, openingRhinos, produce, research } from './production.js'
 import { securePosts, site, hasPlot } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
+import { guardConvoy, guardPlot, openHarbor, relocate, workGems } from './map-plans/opening.js'
 
 export class Campaign {
   private readonly raid = new RaidPlanner()
@@ -66,6 +67,10 @@ export class Campaign {
   private readonly retryPlots = new Map<string, number>()
   private nextWave = 0
   private nextHarass = 0
+  // Undefined until the one permitted relocation. An empty convoy is
+  // the refinery-first opening without an escort.
+  private convoy: number[] | undefined
+  private directedMiner: number | undefined
   private mineRaid: MineRaid | undefined
   private reservePeak = 0
   private lastGain = 0
@@ -102,6 +107,8 @@ export class Campaign {
       ...(this.retryPlots.size && { retryPlots: [...this.retryPlots] }),
       nextWave: this.nextWave,
       nextHarass: this.nextHarass,
+      ...(this.convoy && { convoy: [...this.convoy] }),
+      ...(this.directedMiner && { directedMiner: this.directedMiner }),
       ...(this.mineRaid && { mineRaid: { ...this.mineRaid, ids: [...this.mineRaid.ids] } }),
       reservePeak: this.reservePeak,
       lastGain: this.lastGain,
@@ -152,6 +159,14 @@ export class Campaign {
     }
     this.nextWave = integer(raw.nextWave, 'nextWave')
     this.nextHarass = integer(raw.nextHarass ?? 0, 'nextHarass')
+    const convoy = raw.convoy
+    check(
+      convoy === undefined || (Array.isArray(convoy) && (convoy.length === 0 || convoy.length === 2)),
+      'INVALID_CONVOY',
+    )
+    this.convoy = convoy?.map((id) => integer(id, 'escort', 1))
+    this.directedMiner =
+      raw.directedMiner === undefined ? undefined : integer(raw.directedMiner, 'directedMiner', 1)
     this.mineRaid = undefined
     const ore = raw.mineRaid
     if (ore != null) {
@@ -265,6 +280,7 @@ export class Campaign {
       else if (pause) f.resisted.add(id)
     }
     if (bridge) f.assigned.add(bridge.id)
+    if (f.mapPlan?.picket) guardPlot(f)
     // Count a local attack together. In a free-for-all the planes on
     // distant runways need not all be headed for this particular base.
     let incoming = 0,
@@ -330,16 +346,20 @@ export class Campaign {
           f.power = f.choices.find((t) => products[t]!.group === 'structure' && products[t]!.power > 0)
       }
     }
+    const departing = !rescue && !this.convoy && f.mapPlan?.relocation && relocate(f)
+    if (departing) this.convoy = departing
+    else if (this.convoy?.length && f.mapPlan?.relocation) guardConvoy(f, this.convoy)
     if (!rescue) homeFactory(f)
-    const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
-    if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
-    service(f, rescue)
     const dockReady = (type: string) => {
       if (tick < this.checkCoast) return false
       if (site(f, type, true)) return true
       this.checkCoast = tick + 600
       return false
     }
+    if (!rescue && f.mapPlan?.portBeforeLab) openHarbor(f, dockReady)
+    const researching = !rescue && this.yr && research(f, this.raid.carrier !== undefined)
+    if (request.vehicle && !f.threats.length && h.credits >= 4800) f.plan(request.vehicle)
+    service(f, rescue)
     const coastalTech =
       this.yr &&
       !f.land &&
@@ -408,10 +428,16 @@ export class Campaign {
     guardBarracks(f)
     if (oil || (!rescue && !repair && this.harvested && tick - this.deliveryAt >= 3600))
       remainingBudget(f, oil)
+    // A packed yard can still leave vehicle and infantry queues running.
+    if (departing) {
+      queue.delete('structure')
+      queue.delete('defense')
+    }
     for (const type of queue.values()) send('build:queue', { type })
     aidAllies(f)
     protectRefinery(f)
     divertMiners(f)
+    if (!rescue && f.mapPlan?.gems) this.directedMiner = workGems(f, this.directedMiner)
     for (const r of my) {
       const d = products[r.type]!,
         state = r.own!.status
@@ -461,8 +487,20 @@ export class Campaign {
         h.faction !== 'soviet' ||
         (tick >= 14000 ? f.count('tank') >= 5 : f.count('tank') >= 7)) &&
       (tick < 18000 || f.armor.length >= columnSize(f) + 2 || !f.has('factory'))
+    const probe =
+      !this.nextHarass &&
+      tick >= 3600 &&
+      tick <= 9600 &&
+      !rescue &&
+      !this.convoy &&
+      f.factories &&
+      f.armor.length >= 3
+        ? f.mapPlan?.contest
+        : undefined
     const attack =
-      tick >= this.nextHarass || this.mineRaid ? harass(f, this.wave, raid, this.mineRaid) : undefined
+      tick >= this.nextHarass || this.mineRaid
+        ? harass(f, this.wave, raid, this.mineRaid, probe)
+        : undefined
     if (attack && !this.mineRaid) this.nextHarass = tick + 2400
     this.mineRaid = attack
     // Keep both a Chronosphere landing and a shielded attack on the front.
@@ -558,8 +596,10 @@ export class Campaign {
       barracksOnly ||
       (f.factories > 0 && (f.mines.length > 0 || h.fundsPerPeriod > 0)) ||
       (f.contested && tick < 1800 && f.mcvs.length > 0)
+    const squad = f.landSquad
     const muster =
       (barracksOnly ||
+        !!squad ||
         f.contested ||
         allies ||
         (this.yr && soviet) ||
@@ -681,12 +721,20 @@ export class Campaign {
           f.ready(r) &&
           (r.own?.status?.charge ?? 0) >= products[r.type]!.charge - 450,
       )
+    // Naval War disables the main tanks. Count only a fresh mobile group.
+    // A fleet offshore and deployed home guards cannot cross the bridge.
+    const inlandPush =
+      squad &&
+      muster &&
+      !groundThreats.length &&
+      reserve.filter((r) => tag(r.type, 'basic') || r.type === 'shk').length >= squad
     // Keep the original infantry rush and let surviving barracks
     // send a small squad even when no more armour can be built.
     const footPush =
-      (barracksOnly || (f.contested && rush && strength > defense * ratio)) &&
-      reserve.filter((r) => products[r.type]!.group === 'infantry' && units[r.type]!.movement !== 'air')
-        .length >= (barracksOnly ? 5 : 9)
+      inlandPush ||
+      ((barracksOnly || (f.contested && rush && strength > defense * ratio)) &&
+        reserve.filter((r) => products[r.type]!.group === 'infantry' && units[r.type]!.movement !== 'air')
+          .length >= (barracksOnly ? 5 : 9))
     const attack = muster
       ? footPush ||
         (!waitForTech &&
@@ -730,10 +778,18 @@ export class Campaign {
       // Keep a small picket against a third party's engineers and infantry.
       let hold =
         !finish && land && !barracksOnly ? (allies || multiFront ? 3 : f.teammates.length ? 2 : 0) : 0
+      if (inlandPush) hold = allies ? 0 : Math.min(1, hold)
       let vehicles =
         multiFront && !finish && line.length >= 5 ? Math.min(2, Math.floor(line.length / 5)) : 0
       for (const r of reserve) {
-        if (muster && allies && !barracksOnly && (tag(r.type, 'basic') || tag(r.type, 'sentry'))) continue
+        if (
+          muster &&
+          allies &&
+          !barracksOnly &&
+          !inlandPush &&
+          (tag(r.type, 'basic') || tag(r.type, 'sentry'))
+        )
+          continue
         if (hold && tag(r.type, 'basic') && f.near(r)) {
           hold--
           continue

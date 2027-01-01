@@ -157,6 +157,28 @@ export function approachLane(
   const width = rush ? Math.min(28, length * 0.43) : Math.min(23, length * 0.36)
   const movement = units[lead.type]!.movement
   if (probe) score += 28
+  // Try the surveyed mining flank on the opening approach. Exposed or
+  // excessively circuitous legs still lose to the normal lane search.
+  const flank = f.mapPlan?.flank
+  if (
+    flank &&
+    target &&
+    !last &&
+    f.tick < 15000 &&
+    distance(objective, flank) < 33 ** 2 &&
+    f.connected(movement, lead, flank) &&
+    // Ore prevents construction but vehicles can drive over it.
+    !f.roads.vehicleObstacles().has(flank.y * f.b.width + flank.x)
+  ) {
+    const value = cost(flank) - 18
+    if (value < score) {
+      const path = f.roads.path(lead, flank)
+      if (path && path.length < length * 1.4) {
+        best = flank
+        score = value
+      }
+    }
+  }
   if (score < 4) return best
   function checkLanes(offset: number) {
     let reachable = false

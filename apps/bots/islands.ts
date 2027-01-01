@@ -115,7 +115,11 @@ export function island(f: Front, boat?: Row, air = false, landed: Row[] = []): L
       (!target && f.visible(site))
     )
       continue
-    candidates.push({ site, target, crew, score })
+    // A surveyed first landing is only a tiebreak between plausible
+    // neutral islands. Never divert a loaded transport or a landed crew.
+    const landing = f.mapPlan?.landing
+    const preferred = landing && !distance(landing, site) && !target?.owner && f.tick < 12000
+    candidates.push({ site, target, crew, score: preferred && score > 0 && !crew ? score * 0.55 : score })
   }
   for (const { site, target, crew } of candidates.sort((a, b) => a.score - b.score)) {
     const d = products[site.type]!

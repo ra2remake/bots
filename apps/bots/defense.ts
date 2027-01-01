@@ -658,6 +658,15 @@ export function garrison(f: Front) {
   }
   const box = products[yard.type]!
   const approach = f.starts[0] ?? f.objective
+  // An incursion can entrench the whole reserve. Release a group at once
+  // and avoid toggling deployment when a scout briefly leaves our sight.
+  const release =
+    f.landSquad &&
+    f.tick % 150 === 0 &&
+    !f.threats.length &&
+    !f.airPost &&
+    f.count('basic') >= gi + f.landSquad &&
+    !f.armedEnemies.some((r) => distance(r, home) < 21 ** 2)
   const intruders = f.threats.filter(
     (e) =>
       distance(home, e) <= 9 ** 2 &&
@@ -685,6 +694,10 @@ export function garrison(f: Front) {
     if (tag(r.type, 'basic')) {
       if (gi) gi--
       else if (!r.combat?.deployed) continue
+      else if (release && !r.own!.status?.origin && distance(home, r) < 16 ** 2 && f.idle(r)) {
+        f.issue(r, 'order:deploy', { deployed: false })
+        continue
+      }
     } else if (tag(r.type, 'sentry')) {
       if (sentry) sentry--
       else if (!r.combat?.deployed) continue

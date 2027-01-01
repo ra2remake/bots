@@ -12,6 +12,39 @@ game.close()
 
 BOT 只获取公开简报、席位查询和指令接口。增加策略时实现 step、save、restore 和 cadence，更新注册表与 package.json 中的 ra2remake.bots 清单。更改存档脑状态格式时调整 botRevision。对局按输入回放时无需加载 BOT。可按版本替换控制器，无须将其写入数值层。
 
+## 强力 BOT 的地图方案
+
+只有 `adaptive` 使用地图方案。[入口](apps/bots/map-plans/atlas.ts)按简报里的 `mapId` 查找七张自带地图和[独立官方地图包](apps/bots/map-plans/official/index.ts)的方案。每张图按照编辑器的出生点顺序列出 `slots`，按本局实际坐标分配。换色、随机换位和缺席不会重排地图标记。前线模式、其他 BOT 和匹配不到方案的席位继续使用通用策略。
+
+新增地图可以先只填 `spawn` 和少数已验证的标记。坐标使用模拟格，地图编号为 `world:` 加地图索引中 `hash` 的前 16 位。不要按显示名称或文件名匹配。基础字段见 [plan.ts](apps/bots/map-plans/plan.ts)。官方包中的 [slot](apps/bots/map-plans/official/chart.ts) 默认向 `gems`、`mine`、`growth` 中的首个标记延伸，`build: false` 让建筑采用常规布局。
+
+| 字段 | 决策用途 |
+| --- | --- |
+| `build`、`mine`、`gems` | 开局建筑延伸方向、首座矿场偏好的矿区、优先侦察和采集的宝石区 |
+| `growth` | 开局没有现矿时，优先侦察并靠近的矿柱 |
+| `claim`、`second` | 工程师首选和备选中立建筑的左上角 |
+| `gate`、`enclosed` | 可破坏的墙格和墙内的据点，省略 `enclosed` 时以首选建筑为目标 |
+| `port` | 船厂所在水域及战车工厂延伸方向，陆地经济建立后提前考虑海军 |
+| `secondaryCoast` | 有近距离陆路威胁时先备装甲。海战规则禁用双方主战坦克时跳过装甲要求，仍要确认海域连通敌岸 |
+| `landSquad` | 兼有作战和海战玩法的五张图，切到海战且仍有陆路时，先保障首批矿场和船厂，再集结机动步兵。可由舰队配合的位置以 6 人为目标，其他位置按桥梁和陆路选 7 至 9 人。已部署的守军、舰艇和上一波残部不计入人数 |
+| `portBeforeLab` | 独立岛屿上雷达建成、有油井收入且能负担时，在作战实验室之前开港 |
+| `coasts`、`landing` | 可用深水点与各自能威胁的出生点编号（从 1 开始），另可指定跨海争夺的中立建筑 |
+| `roads` | 到各出生点的陆路代价，含过桥代价，0 表示自身或无路 |
+| `flank`、`contest` | 首轮主力的候选拐点、侦察和两车小队争夺的目标 |
+| `settle`、`refuge` | 开局展开中心、近邻为敌时的备用地点和矿区 |
+| `cover` | 指定出生位是盟友时，换用整套搭档开局，可改为原地留守、共用矿带的另一块地基，或就近采矿。替代方案独立填写目标和路程，避免沿用远迁前的方向 |
+| `coveredBy` | 指定出生位有盟友时，把共享的油井或宝石带交给离它更近的盟友警戒，省下重复巡逻的小队 |
+| `picket` | 远行开局时，给随行部队单独指定地基外的警戒位置，基地车展开后恢复正常指挥 |
+| `relocation` | 基地车展开的中心和出发阶段，支持 `start`、`refinery`、`escort` |
+
+队友争夺同一建筑时，先分配首选，再分配备选。同级目标优先让近的一家取。自带北极圈还会让改走备选的一家向普通矿延伸，将宝石留给队友。普通双人局起始资金达到 30,000 时，保留绕侧和破墙标记，优先发展高科技。近敌避让、抢地、油井、海战、空矿和《海啸》的提前开港方案仍按本图开局。重部署前先检查简报中的 `redeploy`。
+
+官方包按玩法分成[常规](apps/bots/map-plans/official/standard.ts)、[抢地](apps/bots/map-plans/official/land-rush.ts)、[油井](apps/bots/map-plans/official/wealth.ts)和[海战](apps/bots/map-plans/official/naval.ts)四张表。抢地盘时基地车可能因开局占地而偏离原坐标。先保留精确匹配，再为剩余席位一起分配未用的展开方案，最小化到标记起点和地基的距离平方和。开局侦察犬给地基让路，基地车确认实际车程和地基都合适后才执行。各表的标记只提供候选项，发现威胁、道路中断、争夺目标易主后仍由现有战术模块处理。
+
+复杂的敌我分工可以像 [北极圈](apps/bots/map-plans/arctic.ts) 那样提供 `chooseFront`，返回候选进攻点或 `undefined`。只使用固定简报和本席位已经观察到的信息。地图方案可以跨席位复用，动态任务和重试状态应由各席位独立保存。建造、采矿、工程师和装甲编队仍要检查实时通路、已知火力和预算。空车每趟至多接受一次指定宝石点的建议，之后交给矿车自己绕障。
+
+在 dev 工作区构建后运行 `node --test tests/bot-map-plans.test.mjs tests/bot-official-plans.test.mjs` 核对标记和关键行为。实战复测用 `node scripts/bot-series.mjs --suite officialPack --only xmp24du-ffa --ticks 9600 --out .local/duels/rush-smoke`。换成 `--suite bundled` 并去掉 `--only` 可检查七张自带图。每次使用新的输出目录。
+
 ## 遭遇战决策
 
 | 类型            | 出击与经营                                                                     |

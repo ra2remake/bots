@@ -12,6 +12,8 @@ import { claimable, distance, localReach, validMatchup, type Front, type TryEntr
 import { crewReach, passage } from './routes.js'
 import { coverage, type Cover } from './column.js'
 import { groundFire } from './geography.js'
+import { claimPriority } from './map-plans/atlas.js'
+import { screenPlot } from './map-plans/opening.js'
 
 type Site = Point & { type: string; key: number; score: number; approach: Point; flank?: boolean }
 type Assignment = { site: number; until: number }
@@ -135,6 +137,13 @@ function scoutGoal(f: Front, scout: Row, recent: Point[], chart: ReadonlySet<num
       score = merit
     }
   }
+  const opening = f.mapPlan
+  if (opening && f.tick < 5400) {
+    if (opening.gems) consider(opening.gems, 102)
+    if (opening.growth) consider(opening.growth, 102)
+    if (opening.contest) consider(opening.contest, 92)
+    for (const site of sites) if (claimPriority(opening, site)) consider(site.approach, 94)
+  }
   for (const p of starts) {
     consider(p, 80)
     for (const n of [10, 18])
@@ -214,14 +223,15 @@ function survey(f: Front) {
                 ? 14
                 : 0
     const risk = Math.max(0, ours - theirs) * 1.6 + (theirs < 16 ? 25 : 0)
-    sites.push({ ...p, key: p.y * b.width + p.x, score: ours + risk - value, approach })
+    const priority = claimPriority(f.mapPlan, p)
+    sites.push({ ...p, key: p.y * b.width + p.x, score: ours + risk - value - priority, approach })
   }
   return sites.sort((a, b) => a.score - b.score)
 }
 
 // Flood outwards from the engineer's entry cells. A single open gate
 // is enough. Only shoot an observed obstruction on a sealed perimeter.
-function breach(f: Front, site: Site, reserve: boolean) {
+function breach(f: Front, site: Site, reserve: boolean, gate?: Point) {
   const { b, products, tag } = f
   const d = products[site.type]!
   const solid = f.foundations()
@@ -247,6 +257,10 @@ function breach(f: Front, site: Site, reserve: boolean) {
     for (const [dx, dy] of neighbors) cells.push({ x: at.x + dx, y: at.y + dy })
   }
   const obstacles: { point: Point; unit?: Row }[] = []
+  // The airport is enclosed from the start. A public wall marker lets
+  // us open a safe side before the crew sets out, even under shroud.
+  if (gate && edge.has(gate.y * b.width + gate.x) && b.obstacles.includes(gate.y * b.width + gate.x))
+    obstacles.push({ point: gate })
   for (const r of f.rows) {
     if (r.owner || r.combat?.shield || tag(r.type, 'invulnerable')) continue
     const box = products[r.type]!
@@ -264,9 +278,22 @@ function breach(f: Front, site: Site, reserve: boolean) {
   for (const [k, p] of edge) if (f.visible(p) && b.obstacles.includes(k)) obstacles.push({ point: p })
   if (!obstacles.length) return false
   if (f.threats.length) return true
-  const target = obstacles.sort((a, b) => distance(a.point, f.home) - distance(b.point, f.home))[0]!
+  const target =
+    obstacles.find((o) => o.point === gate) ??
+    obstacles.sort((a, b) => distance(a.point, f.home) - distance(b.point, f.home))[0]!
   const pierces = (type: string) =>
     tag(type, 'tank') && f.units[type]!.weapons.some((id) => b.weapons[id]?.breach)
+  // Train one crew alongside the first tank while the opening budget
+  // still covers it. The assignment itself waits for a confirmed hole.
+  if (
+    gate &&
+    !reserve &&
+    f.tick < 4500 &&
+    f.h.credits > 1600 &&
+    !f.count('engineer') &&
+    f.h.queues.vehicle.some((job) => pierces(job.type))
+  )
+    f.plan(f.find('infantry', 'engineer'))
   const tanks = f.armor
     .filter(
       (r) =>
@@ -278,7 +305,7 @@ function breach(f: Front, site: Site, reserve: boolean) {
     .sort((a, b) => distance(a, target.point) - distance(b, target.point))
   if (!reserve && !tanks.length && !f.my.some((r) => pierces(r.type)) && f.h.credits >= 1200)
     f.plan(f.choices.find(pierces))
-  for (const tank of tanks.slice(0, 2)) {
+  for (const tank of tanks.slice(0, gate ? 1 : 2)) {
     const o = tank.own!.order
     f.assigned.add(tank.id)
     if (target.unit) {
@@ -521,6 +548,22 @@ export class Recon {
       if (oil && !products[site.type]!.income && h.fundsPerPeriod === 0) continue
       if (site.score > (oil ? 85 : reclaim ? 65 : tick < 9000 ? 25 : 55)) continue
       const factory = f.profile[site.type]!.factory
+      const enclosure = f.mapPlan?.enclosed
+      const goal = enclosure ?? f.mapPlan?.claim
+      const gate =
+        goal &&
+        !distance(goal, site) &&
+        (!enclosure ||
+          (f.factories && f.armor.length >= 2 && !f.threats.length && (!oil || h.fundsPerPeriod > 0)))
+          ? f.mapPlan?.gate
+          : undefined
+      if (gate && !target?.owner) {
+        if (breach(f, site, reserve, gate)) continue
+        const entrance = [...ring(site, products[site.type]!.width, products[site.type]!.height)]
+          .filter((p) => !f.foundations().has(key(p)) && f.connected('foot', home, p))
+          .sort((a, b) => distance(a, gate) - distance(b, gate))[0]
+        if (entrance) site = { ...site, approach: entrance, flank: true }
+      }
       // A large factory can have one entrance under a gun and another
       // behind our lines. Walk to the safe side before asking to enter,
       // since the engine would otherwise choose the nearest corner.
@@ -537,7 +580,7 @@ export class Recon {
           .find((p) => !f.foundations().has(key(p)) && route(home, p) === p)
         if (flank) site = { ...site, approach: flank, flank: true }
       }
-      const entry = factory || homeOil(site) ? site.approach : site
+      const entry = gate || factory || homeOil(site) ? site.approach : site
       // A rear factory can share a small plateau with a rival. Use the
       // actual approach hazard test instead of vetoing it for a distant gun.
       const local = homeOil(site) || (factory && !target?.owner && distance(home, entry) <= 12 ** 2)
@@ -545,7 +588,12 @@ export class Recon {
         (r) =>
           distance(entry, r) < (local || (factory && tag(r.type, 'scout')) ? 6 : 11) ** 2 &&
           r !== target &&
-          !!crewReach(f, r),
+          !!crewReach(f, r) &&
+          // Use the actual firing arc at the surveyed opening. A garrison
+          // across the street can be nearby without covering this gate.
+          (!gate ||
+            !building(products[r.type]!) ||
+            distance(entry, nearest(entry, r, products[r.type]!)) <= (crewReach(f, r) + 1) ** 2),
       )
       if (danger && !f.force.some((r) => distance(r, site) < 9 ** 2)) continue
       // A new gun may cut the road behind a crew that already passed it.
@@ -561,7 +609,7 @@ export class Recon {
         )
       )
         continue
-      if (target && !target.owner && breach(f, site, reserve)) {
+      if (!gate && target && !target.owner && breach(f, site, reserve)) {
         for (const [id, a] of this.tasks)
           if (a.site === site.key) {
             this.tasks.delete(id)
@@ -595,7 +643,14 @@ export class Recon {
           : 32
         : 0)
     available.sort((a, b) => priorityOf(a) - priorityOf(b))
-    if (!reserve && !oil && !repair && !available.some((s) => nearbyFactory(s) || homeOil(s)))
+    const openingClaim = (s: Site) =>
+      tick < 5400 && !contacts.get(s.key)?.owner && claimPriority(f.mapPlan, s) > 0
+    if (
+      !reserve &&
+      !oil &&
+      !repair &&
+      !available.some((s) => nearbyFactory(s) || homeOil(s) || openingClaim(s))
+    )
       this.rush(f, localRoute)
     // Reserve one nearby site per allied engineer on approach. Allied
     // orders are private, so use only visible positions and motion.
@@ -779,6 +834,7 @@ export class Recon {
     const recapture = want && contacts.get(want.key)?.owner && strategic(want) && !f.threats.length
     const factory = want && nearbyFactory(want)
     const bonus = want && homeOil(want)
+    const planned = want && openingClaim(want)
     const localOil =
       bonus || (want && products[want.type]!.income && distance(want, home) < 33 ** 2 && h.credits > 3200)
     // A stranded landing party cannot claim a mainland site. Only count
@@ -806,6 +862,7 @@ export class Recon {
       (oil ||
         factory ||
         recapture ||
+        planned ||
         localOil ||
         tick > 7500 ||
         (!localCrew && this.nextScout === 0 && !!products[want.type]!.income) ||
@@ -863,7 +920,8 @@ export class Recon {
     if (!reserve) {
       if (
         repair ||
-        (needCrew && (oil || factory || bonus || (this.nextScout === 0 && products[want!.type]!.income)))
+        (needCrew &&
+          (oil || factory || bonus || planned || (this.nextScout === 0 && products[want!.type]!.income)))
       )
         plan(find('infantry', 'engineer'))
       if (
@@ -956,6 +1014,8 @@ export class Recon {
         const order = dog.own!.order
         if (order.kind !== 'attack' || order.target !== danger.id)
           issue(dog, 'order:attack', { target: danger.id })
+      } else if (f.mapPlan?.settle && !f.yard && f.mcvs.length && tick < 1800) {
+        screenPlot(f, dog, f.mapPlan.spawn)
       } else if (!i && !h.satellite && (priority || !near(dog) || dogs.length > 1)) {
         explore(dog)
       } else if (i && !near(dog)) move(dog, home)

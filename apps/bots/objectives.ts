@@ -140,7 +140,9 @@ export function objectives(f: Front) {
   const { enemies, home, units, profile, armedEnemies } = f
   const sites = enemies.filter((r) => profile[r.type]!.priority)
   if (!sites.length) {
-    teamFront(f)
+    const priority = f.mapPlan?.chooseFront?.(f, alliedColumn(f))
+    if (priority) f.objective = priority
+    else teamFront(f)
     return []
   }
   const support = alliedColumn(f)
@@ -415,16 +417,17 @@ export function harass(
   wave: ReadonlySet<number>,
   allow: boolean,
   raid?: MineRaid,
+  probe?: Point,
 ): MineRaid | undefined {
   const { enemies, tag, armor, threats, assigned } = f
-  if (f.style === 'classic' || (!allow && !raid && wave.size < 2)) return
+  if (f.style === 'classic' || (!allow && !raid && !probe && wave.size < 2)) return
   const targets = enemies.filter(
     (r) =>
       !r.combat?.shield &&
       !r.combat?.phasing &&
       (f.profile[r.type]!.miner || f.profile[r.type]!.slaveMine),
   )
-  if (!raid && (!targets.length || threats.length || armor.length < 4)) return
+  if (!raid && ((!targets.length && !probe) || threats.length || armor.length < (probe ? 3 : 4))) return
   // Keep detachments within recall distance when several independent
   // rivals can reach us. A pair should not strand a small spearhead.
   const contested = multipleRivals(f)
@@ -451,6 +454,33 @@ export function harass(
       (tag(r.type, 'tank') || tag(r.type, 'magnet') || ['mgtk', 'ytnk', 'ttnk'].includes(r.type)),
   )
   const route = passage(f, 'track', 'assault')
+  // One opening patrol can challenge a public seam before a truck
+  // has been spotted. Use the same recall, cover and loss checks as
+  // a normal raid. Do not peel vehicles off a committed column.
+  if (!raid && probe && !wave.size && exposed(probe) && distance(f.home, probe) > 22 ** 2) {
+    const pair = available
+      .filter(
+        (r) =>
+          f.idle(r) &&
+          r.hp * 4 >= r.maxHp * 3 &&
+          f.near(r) &&
+          f.connected(f.units[r.type]!.movement, r, probe) &&
+          route(r, probe) === probe,
+      )
+      .slice(0, 2)
+    if (pair.length === 2 && distance(pair[0]!, pair[1]!) < 18 ** 2) {
+      const path = f.roads.path(pair[0]!, probe)
+      if (path && path.length < 100 && path.every(exposed)) {
+        raid = {
+          x: probe.x,
+          y: probe.y,
+          ids: pair.map((r) => r.id),
+          until: f.tick + Math.min(2100, 600 + path.length * 22),
+        }
+      }
+    }
+    if (!raid && !allow) return
+  }
   const attack = (pair: Row[], target: Row) => {
     for (const r of pair) {
       const order = r.own!.order
@@ -482,9 +512,10 @@ export function harass(
       }
       // Wait briefly at a live patch for the next load. Do not follow
       // an empty vehicle into a base, even with satellite vision.
-      if (active(raid) && pair.every((r) => route(r, raid) === raid)) {
+      const scouting = f.mapPlan?.contest && distance(raid, f.mapPlan.contest) === 0 && !f.visible(raid)
+      if ((active(raid) || scouting) && pair.every((r) => route(r, raid) === raid)) {
         for (const r of pair) {
-          if (distance(r, raid) > 6 ** 2) f.move(r, raid)
+          if (distance(r, raid) > 6 ** 2) f.move(r, raid, !!scouting)
           else if (!f.idle(r)) f.issue(r, 'order:stop')
           else assigned.add(r.id)
         }

@@ -331,12 +331,25 @@ export function produce(
       : undefined
   const ports = my.filter((r) => products[r.type]!.producers.includes('naval'))
   const navalBase = ports.length > 0
+  const squad = f.landSquad
+  const expandArmor = land && !squad
+  // On shared coasts, cover the land front first. Oil maps need both
+  // a steady income and a technology base before opening another queue.
+  const earlyFleet =
+    !!f.mapPlan?.port &&
+    !!f.factories &&
+    !danger &&
+    !h.low &&
+    (!f.mapPlan.secondaryCoast || !land || (armor.length >= 3 && (tech || stock >= 3200))) &&
+    (workers >= 2 || (oil && tech && h.fundsPerPeriod >= 60 && stock >= 1600))
+  const earlyPort = earlyFleet && !navalBase && stock >= 500
   const secondCoast = ports.length < 2 && (bombardment || (tech && stock >= 2500 && tick >= 12000))
   const wantShips =
     naval &&
     (!navalBase || secondCoast) &&
     !h.queues.structure.length &&
-    (ferry ||
+    (earlyPort ||
+      ferry ||
       (!land && stock >= 650) ||
       (bombardment && stock >= 1000) ||
       (tech && !mobilize && stock >= (allies ? 1800 : 3200) && (rich || !danger))) &&
@@ -523,7 +536,8 @@ export function produce(
       (stock >= 850 || (stock >= 350 && armor.some((r) => r.hp * 4 < r.maxHp * 3))) &&
       (!yr || tech) &&
       (!soviet || count('tank') >= 4)
-    if (investMine && (workers < 3 || growIndustry)) next = refinery
+    if (earlyPort && wantShips) next = naval
+    else if (investMine && (workers < 3 || growIndustry)) next = refinery
     else if (catchUp && (yuri || !miner) && workers < 2) next = refinery
     else if (maintenance && find('structure', 'depot')) next = find('structure', 'depot')
     else if (investMine) next = refinery
@@ -556,7 +570,7 @@ export function produce(
       ).length
       const goal = stock > 12000 ? 8 : 5
       if (fields && !oil && workers < Math.min(goal, factories + 3, 6)) next = refinery
-      if (!next && factories < goal && (land || yuri || factories < 2)) next = factory
+      if (!next && factories < goal && (expandArmor || yuri || factories < 2)) next = factory
       if (!next && !count('depot') && allies) next = find('structure', 'depot')
       // Compare the actual integer delays. A new barracks can discount
       // training time without saving even one tick per progress step.
@@ -578,7 +592,7 @@ export function produce(
       if (!next && accelerate && barracksCount < (land ? 3 : 2)) next = barracks
       if (!next && allies && h.pads < 12) next = find('structure', 'radar')
       if (!next && spare < 250) next = power
-      if (!next && land && factories < 15 && h.queues.vehicle.length) next = factory
+      if (!next && expandArmor && factories < 15 && h.queues.vehicle.length) next = factory
       if (
         !next &&
         navalBase &&
@@ -828,6 +842,22 @@ export function produce(
   if (desolator && stock >= 700 && numbers(desolator) < (rush >= 3 || rich ? 3 : stock >= 1800 ? 2 : 1))
     plan(desolator)
   if (air && count('antiair') < 3) plan(find('infantry', 'antiair'))
+  // Keep cash for the fleet on a shared coast. A blocked shipyard
+  // should not indefinitely prevent an attack on the land front.
+  if (
+    squad &&
+    factories &&
+    !danger &&
+    !h.low &&
+    income &&
+    (!f.mapPlan?.port || navalBase || tick > 9000) &&
+    stock >= (f.mapPlan?.port ? 1400 : 850)
+  ) {
+    if (soviet && choices.includes('shk') && numbers('shk') < 4 && troops >= 4) plan('shk')
+    if (troops < squad + (allies ? 6 : 3)) plan(basic)
+    if (stock >= 2200 && choices.includes('ttnk') && numbers('ttnk') < 5) plan('ttnk')
+    if (stock >= 2100 && numbers(screen) < 2) plan(screen)
+  }
   const veteran = h.spyTech.includes('veteran-infantry')
   const rocket =
     allies &&
@@ -868,12 +898,14 @@ export function produce(
       if (radar && numbers('virus') < 1 && choices.includes('virus')) plan('virus')
     }
   }
+  const firstShip = earlyFleet && navalBase && !my.some((r) => products[r.type]!.group === 'naval')
+  const navalBudget = post && income ? 300 : bombardment ? 550 : firstShip ? 400 : land ? 950 : 650
   if (
     navalBase &&
     (!mobilize || bombardment || post) &&
     !h.queues.naval.length &&
     !f.queue.has('naval') &&
-    stock >= (post && income ? 300 : bombardment ? 550 : land ? 950 : 650) &&
+    stock >= navalBudget &&
     (bombardment || ports.map(f.center).some(seaway(f)))
   ) {
     const water = f.zones('float').at

@@ -1017,6 +1017,12 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     (!campaign ||
       (!tag(type, 'superweapon') && !tag(type, 'cloner') && !tag(type, 'satellite') && !tag(type, 'gap')))
   let aim: Aim = defense ? (campaign ? defenseAim(f, type) : objective) : home
+  const plan = f.mapPlan
+  if (plan && !defense && !f.contested && f.tick < 5400) {
+    if (plan.build && !f.has('proc') && (d.power > 0 || d.provides.includes('barracks'))) aim = plan.build
+    if (plan.port && (dock || (factory && !f.factories && (!plan.secondaryCoast || !f.land))))
+      aim = plan.port
+  }
   // A barracks rebuilt under a gun can keep resetting the factory queue.
   // A power plant near a remote derrick can be in range of a carrier
   // even when its centre is out of range. Check the nearest edge.
@@ -1042,6 +1048,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
       ? deposits(f).filter(({ at }) => anchors.some((r) => distance(r, at) <= 28 ** 2))
       : []
   const depots = proc ? my.filter((r) => tag(r.type, 'refinery')).map(center) : []
+  const preferred = !depots.length && f.tick < 5400 && plan && (plan.gems ?? plan.mine)
   const posts = proc && campaign && depots.length ? miningPosts(f, depots) : []
   // On a tight opening, keep the bonus truck on a productive home field.
   // A second district would tie up the power for the radar and lab. Let
@@ -1055,6 +1062,7 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     f.h.credits < 1500 &&
     patches.some((p) => p.covered && p.known && p.value >= 80)
   if (proc && !patches.length) {
+    if (plan?.growth && !depots.length && !b.minerals.length) aim = plan.growth
     let nearest = Infinity
     for (const p of b.minerals) {
       const value = distance(p, home)
@@ -1123,7 +1131,8 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
               distance(at, patch.at) +
               (patch.covered && !bonus ? 170 : 0) -
               Math.min(50, patch.value / 3) +
-              (patch.known ? 0 : 15)
+              (patch.known ? 0 : 15) -
+              (preferred && distance(preferred, patch.at) <= 7 ** 2 ? (plan?.gems ? 220 : 90) : 0)
             if (cost < value && connected(movement, at, patch.at)) {
               value = cost
               field = patch.at
