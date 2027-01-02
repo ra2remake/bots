@@ -1,18 +1,37 @@
 import { building, nearest } from '@ra2remake/engine/modules/tactics/api.js'
-import type { Point } from '@ra2remake/engine/modules/tactics/api.js'
+import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
 
 // A public starting deposit is a lead, not a harvest order. Once a tile is
 // visible only live ore is considered. Use one real tile per small patch so
 // path and harvest orders never point at the empty centre of a ring of ore.
+const patches = new WeakMap<Front, ReturnType<typeof groupDeposits>>()
 export function deposits(f: Front) {
-  const bins = new Map<number, { at: Point; known: boolean; value: number; amount: number }>()
+  let known = patches.get(f)
+  if (!known) patches.set(f, (known = groupDeposits(f)))
+  return known
+}
+
+function groupDeposits(f: Front) {
+  const bins = new Map<
+    number,
+    { at: Point; known: boolean; value: number; amount: number; live: number; cells: number }
+  >()
+  // A single seven-cell square can straddle a narrow channel. Separate
+  // the banks before selecting a representative cell or adding ore.
+  const region = f.style === 'adaptive' && !f.b.front ? f.zones('track').at : undefined
   const add = (at: Point, amount: number, known: boolean) => {
-    const key = Math.floor(at.y / 7) * f.b.width + Math.floor(at.x / 7)
+    const bank = region ? region(at) * f.b.tiles.length : 0
+    const key = (bank + Math.floor(at.y / 7)) * f.b.width + Math.floor(at.x / 7)
     const bin = bins.get(key)
-    if (!bin) bins.set(key, { at, known, amount, value: amount })
+    if (!bin)
+      bins.set(key, { at, known, amount, value: amount, live: known ? amount : 0, cells: Number(known) })
     else {
       bin.value += amount
+      if (known) {
+        bin.live += amount
+        bin.cells++
+      }
       if ((known && !bin.known) || (known === bin.known && amount > bin.amount)) {
         bin.at = at
         bin.known = known
@@ -25,10 +44,13 @@ export function deposits(f: Front) {
   const depots = f.my
     .filter((r) => f.tag(r.type, 'refinery') || f.tag(r.type, 'slave-mine'))
     .map(f.center)
-  return [...bins.values()].map(({ at, known, value }) => ({
+  return [...bins].map(([bin, { at, known, value, live, cells }]) => ({
+    bin,
     at,
     known,
     value,
+    live,
+    cells,
     covered: depots.some((p) => distance(p, at) < 11 ** 2),
   }))
 }
@@ -80,6 +102,28 @@ export function groundFire(f: Front, foundation?: { width: number; height: numbe
     )
   if (!foundation && !clearing) fireByFront.set(f, unsafe)
   return unsafe
+}
+
+// The yard centre is inside an occupied foundation. A retreat to that
+// cell can leave a miner circling the walls across another truck's route.
+export function retreatMiner(f: Front, r: Row, exposed: ReturnType<typeof groundFire>) {
+  const key = (p: Point) => p.y * f.b.width + p.x
+  const traffic = f.roads.vehicleObstacles().copy()
+  for (const unit of f.rows) {
+    if (unit === r || unit.combat?.moving || f.units[unit.type]!.movement === 'air') continue
+    traffic.add(key(unit))
+  }
+  const path = f.roads.path(r, f.home, 5, traffic)
+  if (!path) return false
+  for (let i = path.length - 1; i >= 0; i--) {
+    const p = path[i]!
+    if (distance(r, p) < 4 || distance(p, f.home) > 8 ** 2 || f.blocked().has(key(p)) || exposed(p))
+      continue
+    f.blocked().add(key(p))
+    f.move(r, p)
+    return true
+  }
+  return false
 }
 
 export function isolated(f: Front, at: Point) {

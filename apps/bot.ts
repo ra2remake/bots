@@ -23,6 +23,7 @@ import { makeRoom, site } from './bots/construction.js'
 import { passage } from './bots/routes.js'
 import { bridgeTask, canDispatch, repairBudget } from './bots/bridges.js'
 import { emergencySale, oilRecovery } from './bots/economy.js'
+import { essentialDock, slots } from './bots/mining.js'
 import { occupied, placementMask } from '@ra2remake/engine/apps/briefing.js'
 import type { Briefing } from '@ra2remake/engine/apps/briefing.js'
 export { briefing } from '@ra2remake/engine/apps/briefing.js'
@@ -431,8 +432,17 @@ export class Bot {
     const enemy = rows.filter(
       (r) => r.owner && !partners(b.teams, r.owner, player) && !force.profile[r.type]!.wall,
     )
-    const send = (type: string, payload: PlayerIntent['payload']) =>
+    // Mining, recovery and emergency spending all see the same job head.
+    // A second cancellation would refund the next job in that lane.
+    let cancelled: Set<string> | undefined
+    const send = (type: string, payload: PlayerIntent['payload']) => {
+      if (type === 'build:cancel' && typeof payload.lane === 'string') {
+        if (cancelled?.has(payload.lane)) return
+        cancelled ??= new Set()
+        cancelled.add(payload.lane)
+      }
       this.seat.input.submit({ type, payload })
+    }
     // Selling frees the controller immediately. Re-query prerequisites
     // next decision before spending the refund or using a captured factory.
     const captives = my.filter(
@@ -615,11 +625,13 @@ export class Bot {
       force,
       enemy,
     )
+    this.campaign?.mining.inspect(field, this.oilMode)
     this.campaign?.watchAir(field)
     if (this.tried.size && this.campaign)
       for (const r of my)
         if (building(products[r.type]!)) this.tried.delete(r.type + ':' + (r.y * b.width + r.x))
     for (const lane of ['structure', 'defense'] as const) {
+      if (cancelled?.has(lane)) continue
       const head = job(lane)
       if (!head || head.work < products[head.type]!.time * 1000) {
         this.clearing.delete(lane)
@@ -697,6 +709,7 @@ export class Bot {
       !oilMode &&
       (h.fundsPerPeriod <= 12 || (h.harvested && h.fields.length)) &&
       replacement &&
+      (slots(field, products[replacement]!.group) > 0 || essentialDock(field, replacement)) &&
       (h.built >= 3 || fieldBase || stranded)
         ? replacement
         : undefined

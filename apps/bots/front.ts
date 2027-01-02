@@ -14,6 +14,7 @@ import type { Briefing } from '../bot.js'
 import type { Strategy } from './roster.js'
 import { mapPlan } from './map-plans/atlas.js'
 import type { Roads } from './roads.js'
+import type { OrePlan } from './ore.js'
 
 export const distance = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2
 
@@ -833,6 +834,8 @@ export function front(
   return {
     b,
     mapPlan: planForHome,
+    ore: undefined as OrePlan | undefined,
+    standbyMiners: undefined as Set<number> | undefined,
     // Cover the first refineries and opening shipyards before releasing
     // the infantry reserve. Recheck the land connection after bridge losses.
     landSquad: land && tick >= 6000 ? planForHome?.landSquad : undefined,

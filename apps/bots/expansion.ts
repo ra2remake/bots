@@ -3,8 +3,10 @@ import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { check, integer, record, type Json } from '@ra2remake/engine/packages/contracts/data.js'
 import { clearance } from './column.js'
 import { distance, type Front } from './front.js'
-import { deposits, groundFire, isolated, miningPosts } from './geography.js'
+import { deposits, groundFire, isolated, miningPosts, retreatMiner } from './geography.js'
 import { site } from './construction.js'
+import { mayHire } from './mining.js'
+import { ramp, roadFrom } from './ore.js'
 
 // No hidden enemy positions or routes. Require a connected region, and
 // recheck the corridor as scouts and the convoy uncover new contacts.
@@ -18,7 +20,10 @@ function corridor(from: Point, to: Point, unsafe: ReturnType<typeof groundFire>)
 
 function frontier(f: Front, from: Point, movement: string, unsafe: ReturnType<typeof groundFire>) {
   const cost = (p: ReturnType<typeof deposits>[number]) =>
-    distance(from, p.at) - Math.min(250, p.value) + (p.known ? 0 : 120)
+    distance(from, p.at) -
+    Math.min(250, p.value) +
+    (p.known ? 0 : 120) -
+    (f.ore?.dock && f.ore.target && distance(f.ore.target, p.at) < 9 ** 2 ? 1400 : 0)
   return deposits(f)
     .filter(
       ({ at, covered }) =>
@@ -47,6 +52,25 @@ function yardSite(f: Front, mcv: string, unit?: Row) {
     // A captured outpost can host the refinery directly. Do not buy a
     // second construction yard just to serve the same deposit.
     if (anchors.some((r) => distance(at, f.center(r)) <= 13 ** 2)) continue
+    // The richest cell of a seam moves while the convoy is on the road.
+    // A clear, nearby foundation still serves it. Do not circle the field
+    // trying to land on a particular six-cell ring.
+    if (
+      f.ore &&
+      unit &&
+      distance(at, unit) <= 10 ** 2 &&
+      distance(at, unit) >= 4 ** 2 &&
+      distance(home, unit) >= 15 ** 2 &&
+      !unsafe(unit, 4) &&
+      siteClear(
+        b,
+        d,
+        units[yard]!.movement,
+        { x: unit.x - Math.floor(d.width / 2), y: unit.y - Math.floor(d.height / 2) },
+        busy,
+      )
+    )
+      return { x: unit.x, y: unit.y }
     let best: Point | undefined,
       score = Infinity
     for (const radius of [6, 8, 10]) {
@@ -60,32 +84,20 @@ function yardSite(f: Front, mcv: string, unit?: Row) {
         best = p
         score = cost
       }
-      if (best) return best
+      if (best) {
+        if (unit && f.ore) {
+          const trip = roadFrom(f, unit, best, unit.type)
+          if (!trip || trip.some((p) => unsafe(p, 1))) {
+            best = undefined
+            score = Infinity
+            continue
+          }
+        }
+        return best
+      }
     }
   }
   return undefined
-}
-
-// The yard centre is inside an occupied foundation. A retreat to that
-// cell can leave a miner circling the walls across another truck's route.
-function retreatMiner(f: Front, r: Row, exposed: ReturnType<typeof groundFire>) {
-  const key = (p: Point) => p.y * f.b.width + p.x
-  const traffic = f.roads.vehicleObstacles().copy()
-  for (const unit of f.rows) {
-    if (unit === r || unit.combat?.moving || f.units[unit.type]!.movement === 'air') continue
-    traffic.add(key(unit))
-  }
-  const path = f.roads.path(r, f.home, 5, traffic)
-  if (!path) return false
-  for (let i = path.length - 1; i >= 0; i--) {
-    const p = path[i]!
-    if (distance(r, p) < 4 || distance(p, f.home) > 8 ** 2 || f.blocked().has(key(p)) || exposed(p))
-      continue
-    f.blocked().add(key(p))
-    f.move(r, p)
-    return true
-  }
-  return false
 }
 
 // An empty gather mission can outlive all ore in automatic scan range.
@@ -108,6 +120,7 @@ function seekDistantOre(f: Front) {
     )
   })
   if (!mine) return
+  if (f.ore && f.refineries.some((d) => f.truckDepot(d.type) && !distance(ramp(f, d), mine))) return
   const mode = f.units[mine.type]!.movement
   const truck = f.profile[mine.type]!.miner
   // Standard trucks search a 48-cell square radius. Let them choose
@@ -197,6 +210,26 @@ export function divertMiners(f: Front) {
     // A safe destination is already an escape route. Redirecting again
     // because the truck is still under fire can alternate two nearby tiles.
     if (!exposed(m.target, short ? -2 : 1) || (short && state?.cargo)) continue
+    // The last empty truck can follow a distant seam into a firefight
+    // before it sees the guns. Preserve it if there is still ore at home.
+    if (
+      f.ore &&
+      f.miners.length === 1 &&
+      f.h.credits < 400 &&
+      !state?.cargo &&
+      danger &&
+      distance(r, f.home) > 24 ** 2 &&
+      !exposed(f.home) &&
+      depots.some(
+        (q) =>
+          distance(q, f.home) < 16 ** 2 &&
+          f.h.fields.some(
+            (p) => distance(p, q) <= 16 ** 2 && f.connected('track', p, q) && !exposed(p, 1),
+          ),
+      ) &&
+      retreatMiner(f, r, exposed)
+    )
+      continue
     const movement = f.units[r.type]!.movement
     let best: Point | undefined,
       cost = Infinity
@@ -268,8 +301,15 @@ export class Expansion {
   private convoy = 0
   private moveMine = 0
   private retry = 0
+  private siteAt = 0
   save(): Json {
-    return { survey: this.survey, convoy: this.convoy, moveMine: this.moveMine, retry: this.retry }
+    return {
+      survey: this.survey,
+      convoy: this.convoy,
+      moveMine: this.moveMine,
+      retry: this.retry,
+      ...(this.siteAt && { siteAt: this.siteAt }),
+    }
   }
   restore(raw: Json) {
     check(record(raw), 'INVALID_EXPANSION')
@@ -277,6 +317,7 @@ export class Expansion {
     this.convoy = integer(raw.convoy, 'convoy')
     this.moveMine = integer(raw.moveMine, 'moveMine')
     this.retry = integer(raw.retry ?? 0, 'retry')
+    this.siteAt = integer(raw.siteAt ?? 0, 'siteAt')
   }
   // Losing the original yard while a convoy is travelling changes its
   // mission. Restore construction on the nearest clear, sheltered plot.
@@ -336,7 +377,7 @@ export class Expansion {
     if (!survey && h.queues.structure.length && h.queues.vehicle.length) return
     const yuri = !miners.length && (h.faction === 'yuri' || f.count('slave-mine') > 0)
     if (yuri) {
-      if (!survey) return
+      if (!survey || f.ore?.target || f.ore?.limit !== undefined) return
       if (
         tick >= this.moveMine &&
         depots.length >= 2 &&
@@ -361,16 +402,45 @@ export class Expansion {
       return
     }
     if (survey) {
-      dispatch(
-        f,
-        miners,
-        depots.filter((r) => f.truckDepot(r.type)),
-      )
+      if (!f.ore?.target && f.ore?.limit === undefined)
+        dispatch(
+          f,
+          miners,
+          depots.filter((r) => f.truckDepot(r.type)),
+        )
       this.survey = tick + 300
     }
     // A lane can be empty for just one decision. Check it even between
     // periodic surveys, before the main base spends the opportunity.
     const proc = find('structure', 'proc')
+    if (!mayHire(f)) return
+    const target = f.ore?.dock && f.ore.target
+    if (
+      target &&
+      proc &&
+      tick >= this.siteAt &&
+      products[proc]!.unload &&
+      miners.length &&
+      !h.queues.structure.length &&
+      !f.queue.has('structure') &&
+      (h.credits >= (h.prices[proc] ?? units[proc]!.cost) ||
+        (h.credits >= 900 && miners.some((r) => r.own?.status?.cargo))) &&
+      miners.length < 7 &&
+      !depots.some((r) => r.combat?.construction || r.own?.status?.bonusPending) &&
+      f.my.some((r) => products[r.type]!.anchor && distance(f.center(r), target) < 23 ** 2)
+    ) {
+      this.siteAt = tick + 180
+      const at = site(f, proc, true)
+      const u = products[proc]!.unload!
+      if (at && !groundFire(f)(at, 2)) {
+        const exit = { type: miners[0]!.type, x: at.x + u.x + 1, y: at.y + u.y }
+        const trip = f.roads.path(exit, target)
+        if (trip && trip.length <= 16 && !trip.some((p) => groundFire(f)(p))) {
+          plan(h.supply - h.demand + products[proc]!.power >= 0 ? proc : find('structure', 'power'))
+          return
+        }
+      }
+    }
     if (proc && !h.queues.structure.length && h.credits >= 2200 && miners.length >= 2) {
       const posts = miningPosts(f, depots.map(f.center))
       // A cliff, water or occupied plots may leave no room at the post.
@@ -387,8 +457,8 @@ export class Expansion {
       tick < this.convoy ||
       !f.has('tech') ||
       h.low ||
-      h.credits < 6000 ||
-      (f.factories < 2 && f.find('structure', 'factory')) ||
+      h.credits < (target ? 4400 : 6000) ||
+      (!target && f.factories < 2 && f.find('structure', 'factory')) ||
       miners.length < 2 ||
       f.armor.length < 3 ||
       f.count('yard') >= 2

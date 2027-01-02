@@ -1,19 +1,19 @@
 import type { Point, Row } from '@ra2remake/engine/modules/tactics/api.js'
 import { distance, type Front } from './front.js'
+import { mayHire, trucks } from './mining.js'
+import { servesReserve } from './ore.js'
 
 export function economy(f: Front) {
-  const { h, products, home, miners, factories } = f
+  const { h, home, miners, factories } = f
   // A sale runs construction in reverse. The released power is real
   // but there is no third truck about to spawn from the departing dock.
   const refineries = f.refineries.filter((r) => f.truckDepot(r.type) && !r.combat?.construction?.reverse)
-  const pending = refineries.filter(
-    (r) => (r.combat?.construction || r.own?.status?.bonusPending) && products[r.type]!.bonus,
-  ).length
-  const workers = miners.length + f.count('slave-mine') + pending
+  const workers = trucks(f)
   const stock = h.credits
   const spare = h.supply - h.demand
   const fields =
-    h.fields.length > 0 || f.b.minerals.some((p) => distance(home, p) < 25 ** 2 && !f.visible(p))
+    mayHire(f) &&
+    (h.fields.length > 0 || f.b.minerals.some((p) => distance(home, p) < 25 ** 2 && !f.visible(p)))
   return { refineries, miners, workers, factories, stock, spare, fields }
 }
 
@@ -53,7 +53,9 @@ function originalFields(b: Front['b'], at: Point) {
 function separateField(f: Front, r: Row, depots: Row[]) {
   const at = f.center(r)
   const others = depots.filter((p) => p !== r).map(f.center)
-  if (!others.length || others.some((p) => distance(p, at) < 10 ** 2)) return false
+  if (!others.length) return false
+  if (servesReserve(f, r, depots)) return true
+  if (others.some((p) => distance(p, at) < 10 ** 2)) return false
   const serves = (p: Point) => {
     const d = distance(at, p)
     if (d > 14 ** 2) return false
@@ -69,6 +71,7 @@ function separateField(f: Front, r: Row, depots: Row[]) {
     if (Math.abs(p.y - at.y) <= 14 && Math.abs(p.x - at.x) <= 14 && serves(p)) return true
   }
   return (
+    (f.ore && f.b.oreVents?.some((p) => serves(p))) ||
     originalFields(f.b, at).some((p) => serves(p) && !f.visible(p)) ||
     f.my.some(
       (u) =>
@@ -85,6 +88,7 @@ function separateField(f: Front, r: Row, depots: Row[]) {
 export function oilRecovery(f: Front) {
   const { h, my, products, tag, home } = f
   if (!h.fundsPerPeriod || h.credits >= 1500 || h.fundsPerPeriod > 12) return false
+  if (f.ore?.target && !f.ore.explore && f.mines.length) return false
   const anchors = [home, ...my.filter((r) => products[r.type]!.anchor).map(f.center)]
   const useful = (p: { x: number; y: number }) =>
     anchors.some((a) => distance(a, p) <= 30 ** 2 && f.connected('track', a, p))

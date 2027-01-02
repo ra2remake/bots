@@ -51,6 +51,7 @@ import { industry, openingRhinos, produce, research } from './production.js'
 import { securePosts, site, hasPlot } from './construction.js'
 import { aidAllies, service } from './service.js'
 import { Expansion, divertMiners } from './expansion.js'
+import { Mining, addsMiner, essentialDock, slots } from './mining.js'
 import { guardConvoy, guardPlot, openHarbor, relocate, workGems } from './map-plans/opening.js'
 
 export class Campaign {
@@ -58,6 +59,7 @@ export class Campaign {
   private readonly strike = new StrikeGroup()
   private readonly robots = new Robots()
   private readonly expansion = new Expansion()
+  readonly mining = new Mining()
   private readonly recon = new Recon()
   private readonly yr: boolean
   private airUntil = 0
@@ -99,6 +101,7 @@ export class Campaign {
       strike: this.strike.save(),
       robots: this.robots.save(),
       expansion: this.expansion.save(),
+      ...(this.mining.active && { mining: this.mining.save() }),
       recon: this.recon.save(),
       airUntil: this.airUntil,
       airStrength: this.airStrength,
@@ -131,6 +134,7 @@ export class Campaign {
     this.strike.restore(raw.strike, this.b)
     this.robots.restore(raw.robots, this.b)
     if (raw.expansion !== undefined) this.expansion.restore(raw.expansion)
+    this.mining.restore(raw.mining, this.b)
     if (raw.raid !== undefined) this.raid.restore(raw.raid, this.b)
     this.airUntil = integer(raw.airUntil, 'airUntil')
     this.airStrength = integer(raw.airStrength ?? (this.airUntil ? 1 : 0), 'airStrength', 0, 16)
@@ -394,6 +398,7 @@ export class Campaign {
       diversify(f)
     }
     if (tick >= 1800 || f.count('yard') || f.count('mcv') > 1) this.expansion.recover(f)
+    this.mining.direct(f)
     if (!oil && !rescue && f.count('yard')) this.expansion.step(f)
     const tryEntry = this.entryLimiter(f)
     coverApproach(f)
@@ -433,7 +438,14 @@ export class Campaign {
       queue.delete('structure')
       queue.delete('defense')
     }
-    for (const type of queue.values()) send('build:queue', { type })
+    let room = slots(f)
+    for (const type of queue.values()) {
+      if (room !== Infinity && addsMiner(f, type)) {
+        if (room <= 0 && !essentialDock(f, type)) continue
+        room--
+      }
+      send('build:queue', { type })
+    }
     aidAllies(f)
     protectRefinery(f)
     divertMiners(f)

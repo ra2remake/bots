@@ -329,6 +329,13 @@ function splitsRoad(
   // Don't trap a friendly vehicle or mobile infantry in a dead end.
   for (const group of [f.my, f.teammates])
     for (const r of group) {
+      // The truck may be out collecting ore. Its only way back to
+      // the bay matters even when the entire apron is empty.
+      const unload = f.ore && f.products[r.type]!.unload
+      if (unload) {
+        mark({ x: r.x + unload.x + 1, y: r.y + unload.y })
+        continue
+      }
       if (
         Math.abs(r.x - center.x) >= radius ||
         Math.abs(r.y - center.y) >= radius ||
@@ -1017,6 +1024,19 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
     (!campaign ||
       (!tag(type, 'superweapon') && !tag(type, 'cloner') && !tag(type, 'satellite') && !tag(type, 'gap')))
   let aim: Aim = defense ? (campaign ? defenseAim(f, type) : objective) : home
+  const district = f.ore?.dock && f.ore.target
+  // Extend ordinary power plants towards the next bay. Do not redirect
+  // defences, strategic buildings or a first factory to a mining outpost.
+  if (
+    district &&
+    d.power > 0 &&
+    d.power <= 200 &&
+    f.factories &&
+    !f.threats.length &&
+    distance(home, district) < 35 ** 2 &&
+    anchors.every((r) => distance(center(r), district) > 10 ** 2)
+  )
+    aim = district
   const plan = f.mapPlan
   if (plan && !defense && !f.contested && f.tick < 5400) {
     if (plan.build && !f.has('proc') && (d.power > 0 || d.provides.includes('barracks'))) aim = plan.build
@@ -1050,6 +1070,11 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
   const depots = proc ? my.filter((r) => tag(r.type, 'refinery')).map(center) : []
   const preferred = !depots.length && f.tick < 5400 && plan && (plan.gems ?? plan.mine)
   const posts = proc && campaign && depots.length ? miningPosts(f, depots) : []
+  const haul =
+    proc &&
+    district &&
+    d.unload &&
+    localReach(b, district, movement, 16, (x, y) => f.roads.vehicleObstacles().has(y * b.width + x))
   // On a tight opening, keep the bonus truck on a productive home field.
   // A second district would tie up the power for the radar and lab. Let
   // a genuine expansion post or a depleted first patch claim its own dock.
@@ -1138,6 +1163,13 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
               field = patch.at
             }
           }
+          if (haul && district && d.unload) {
+            const exit = { x: x + d.unload.x + 1, y: y + d.unload.y }
+            if (distance(exit, district) <= 16 ** 2 && haul(exit)) {
+              value = distance(exit, district) - 420
+              field = district
+            }
+          }
           if (bonus && distance(depots[0]!, at) < 10 ** 2) value -= 125
           else if (depots.some((q) => distance(q, at) < 8 ** 2)) value += 70
           // A wide refinery at the edge of sight may overlap unseen
@@ -1185,6 +1217,33 @@ export function site(f: Front, type: string, campaign: boolean, tried?: Readonly
           if (busy.has(q.y * b.width + q.x)) value += proc && campaign ? 3 : 12
         if (dock && value < score && !openHarbour(f, type, p)) value += 600
         if (access && value < score) value += access(p, undefined, field)
+        // Slave miners unload at the mine, but their crew still need a
+        // short walk from the door. A cliff or a factory can leave all
+        // five workers trapped against the near face of the foundation.
+        if (f.ore && d.worker && field && value < score && distance(at, field) <= 12 ** 2) {
+          const fixed = f.roads.vehicleObstacles()
+          const reach = localReach(
+            b,
+            field,
+            'foot',
+            12,
+            (u, v) =>
+              fixed.has(v * b.width + u) || (u >= x && u < x + d.width && v >= y && v < y + d.height),
+          )
+          if (![...ring(p, d.width, d.height)].some((q) => distance(q, at) <= 2 && reach(q))) value += 450
+        }
+        // A U-shaped cliff can fit inside the local connectivity test.
+        // Compare the road after adding this foundation, not a straight
+        // line through it. Only promising outpost plots need a path.
+        if (district && field === district && value < score && d.unload && d.bonus) {
+          const exit = { x: x + d.unload.x + 1, y: y + d.unload.y, type: d.bonus }
+          const blocked = f.roads.vehicleObstacles().copy()
+          for (let dy = 0; dy < d.height; dy++)
+            for (let dx = 0; dx < d.solidRows; dx++) blocked.add((y + dy) * b.width + x + dx)
+          const trip = f.roads.path(exit, district, 0, blocked)
+          if (!trip || trip.some((q) => groundFire(f)(q))) value += 650
+          else value += Math.max(0, trip.length - 14) * 24
+        }
         if (value < score) {
           score = value
           winner = p

@@ -14,6 +14,8 @@ BOT 只获取公开简报、席位查询和指令接口。增加策略时实现 
 
 ## 强力 BOT 的地图方案
 
+[后续矿点](apps/bots/map-plans/reserves.ts)按地图内容编号和实际出生位匹配。dev 工作区的 `node scripts/bot-ore-plans.mjs --check` 可复核标记，`--csv` 可导出逐出生位调查。没有标记时，[分矿调查](apps/bots/ore.ts)仍会根据本席位可见矿量、卸矿口通路和防守范围选点。只有已启用再生的矿柱才计入枯竭期的预算。[矿车调度](apps/bots/mining.ts)按每两根受控矿柱一辆车向下取整，合并计算赠车和生产队列。超额车辆先卸货，再回收或待命。
+
 只有 `adaptive` 使用地图方案。[入口](apps/bots/map-plans/atlas.ts)按简报里的 `mapId` 查找七张自带地图和[独立官方地图包](apps/bots/map-plans/official/index.ts)的方案。每张图按照编辑器的出生点顺序列出 `slots`，按本局实际坐标分配。换色、随机换位和缺席不会重排地图标记。前线模式、其他 BOT 和匹配不到方案的席位继续使用通用策略。
 
 新增地图可以先只填 `spawn` 和少数已验证的标记。坐标使用模拟格，地图编号为 `world:` 加地图索引中 `hash` 的前 16 位。不要按显示名称或文件名匹配。基础字段见 [plan.ts](apps/bots/map-plans/plan.ts)。官方包中的 [slot](apps/bots/map-plans/official/chart.ts) 默认向 `gems`、`mine`、`growth` 中的首个标记延伸，`build: false` 让建筑采用常规布局。

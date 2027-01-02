@@ -405,6 +405,97 @@ function deliveryLane(f: Front) {
   return lane && { lane, oncoming: undefined }
 }
 
+// After a failed automatic scan there may be no gather target left
+// for departureLane to check. Move guards only when their absence
+// actually reconnects the two ends and there is no open detour.
+function blockedMineRoad(
+  f: Front,
+  truck: Row,
+  goal: Point,
+  max: number,
+  parked?: ReturnType<Front['parkedTraffic']>,
+) {
+  const path = f.roads.path(truck, goal)
+  if (!path?.length || path.length > max) return
+  const key = (p: Point) => p.y * f.b.width + p.x
+  const lane = new Set(path.map(key))
+  const guards = f.my.filter(
+    (r) =>
+      lane.has(key(r)) &&
+      !r.combat?.moving &&
+      f.idle(r) &&
+      (f.armor.includes(r) ||
+        (truck.own && f.products[r.type]!.group === 'infantry' && !r.combat?.deployed)),
+  )
+  if (!guards.length || path.some((p) => groundFire(f)(p))) return
+  const traffic = parked ?? f.parkedTraffic(truck)
+  if (f.roads.path(truck, goal, 0, traffic)) return
+  for (const r of guards) traffic.delete(key(r))
+  return f.roads.path(truck, goal, 0, traffic) ? lane : undefined
+}
+
+// Stopping briefly after a delivery is normal. Check a whole idle
+// fleet at its only bay, or the last truck at a cash-starved base.
+function stalledFleet(f: Front) {
+  if (!f.ore || f.refineries.length !== 1 || !f.miners.length || f.h.credits >= 1600) return
+  const last = f.miners.length === 1
+  if (last ? f.h.credits >= 400 || f.ore.limit === 0 : f.ore.limit !== undefined) return
+  const bay = f.refineries[0]!
+  const off = f.products[bay.type]!.unload
+  if (!off || !f.ready(bay)) return
+  for (const r of f.miners) {
+    const s = r.own!.status
+    if (
+      r.combat?.moving ||
+      r.combat?.working ||
+      s?.cargo ||
+      s?.mission?.kind !== 'gather' ||
+      s.mission.returning ||
+      !f.ready(r)
+    )
+      return
+  }
+  const pad = { x: bay.x + off.x, y: bay.y + off.y }
+  const idle = f.miners.filter((r) => distance(r, pad) <= (last ? 12 : 8) ** 2 && !f.assigned.has(r.id))
+  if (idle.length < (last ? 1 : 2)) return
+  const ore = f.h.fields.filter((p) => distance(p, pad) <= 15 ** 2 && f.connected('track', pad, p))
+  if (ore.length < 5) return
+  const first = ore.sort((a, b) => distance(a, pad) - distance(b, pad))[0]!
+  const lead = idle.sort((a, b) => distance(a, first) - distance(b, first))[0]!
+  const parked = f.parkedTraffic(lead)
+  const target = ore.find((p) => !parked.has(p.y * f.b.width + p.x)) ?? first
+  return blockedMineRoad(f, lead, target, 20, parked)
+}
+
+function miningLane(f: Front) {
+  if (f.tick % 225 || !f.ore || f.threats.length) return
+  const exit = stalledFleet(f)
+  if (exit) return exit
+  // Allied orders and loads are private. Check only an observed
+  // stationary truck and its owner's nearby bay. Chrono miners warp.
+  for (const depot of f.teammates) {
+    const u = f.products[depot.type]!.unload
+    if (!u || !f.ready(depot) || !f.armor.some((r) => distance(r, depot) <= 10 ** 2 && f.idle(r)))
+      continue
+    const pad = { x: depot.x + u.x, y: depot.y + u.y }
+    for (const r of f.teammates) {
+      if (
+        r.owner !== depot.owner ||
+        !f.profile[r.type]!.miner ||
+        f.tag(r.type, 'chrono') ||
+        r.combat?.moving ||
+        r.combat?.working ||
+        distance(r, pad) < 3 ** 2 ||
+        distance(r, pad) > 16 ** 2
+      )
+        continue
+      const lane = blockedMineRoad(f, r, pad, 28)
+      if (lane) return lane
+    }
+  }
+  return undefined
+}
+
 // A tank guarding a teammate can park on the only cell where a miner
 // can unload. Allied cargo and orders are private. Use the visible pad
 // and a stationary truck, and only move our own idle screen.
@@ -546,7 +637,9 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
   directDelivery(f)
   const dock = deliveryLane(f)
   const departure = !dock ? departureLane(f) : undefined
-  const delivery = dock?.lane ?? departure?.lane ?? alliedPad(f)
+  const urgent = dock?.lane ?? departure?.lane ?? alliedPad(f)
+  const mining = urgent ? undefined : miningLane(f)
+  const delivery = urgent ?? mining
   const oncoming = dock?.oncoming ?? departure?.oncoming
   const infantry = stalledInfantry(f)
   if (
@@ -651,9 +744,31 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
       mission?.kind === 'gather' &&
       mission.returning &&
       !f.refineries.some((a) => distance(r, nearest(r, a, f.products[a.type]!)) <= 2)
+    // A returning truck and an empty miner can meet in the only
+    // single-file exit. The empty one has nothing to deliver. Move it
+    // aside only when parked traffic has cut every road to the pad.
+    const emptyBlocker =
+      f.ore &&
+      dock?.lane.has(key(r)) &&
+      d.miner &&
+      !d.worker &&
+      !d.slaveMine &&
+      !r.combat?.working &&
+      !r.own!.status?.cargo &&
+      order.kind === 'idle' &&
+      (!mission ||
+        (mission.kind === 'gather' &&
+          !mission.returning &&
+          !mission.target &&
+          // After a delivery the truck briefly waits on the pad before
+          // automatic departure. It is not stuck in the passing lane.
+          !f.refineries.some((q) => {
+            const pad = f.products[q.type]!.unload
+            return pad && q.x + pad.x === r.x && q.y + pad.y === r.y
+          })))
     if (
       !f.ready(r) ||
-      (r !== oncoming && r !== exit?.guard && !waitingForDock && !f.idle(r)) ||
+      (r !== oncoming && r !== exit?.guard && !waitingForDock && !emptyBlocker && !f.idle(r)) ||
       // A stranded attack wave can occupy every cell between the
       // barracks and the hut. Active orders still keep their priority.
       ((wave.has(r.id) || waiting.includes(r)) &&
@@ -661,18 +776,19 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
         r !== exit?.guard &&
         !repair.has(key(r)) &&
         !delivery?.has(key(r))) ||
-      f.assigned.has(r.id) ||
+      (f.assigned.has(r.id) && !(emptyBlocker && f.standbyMiners?.has(r.id))) ||
       // The engineer is a repair IFV's crew, not an ongoing airlift or raid.
       (r.combat?.passengers && !f.repairCar(r) && !waitingFortress(r)) ||
       r.own!.controllers ||
       (r !== oncoming && r.combat?.moving)
     )
       return false
-    if (waitingForDock || r === exit?.guard) return true
+    if (waitingForDock || emptyBlocker || r === exit?.guard) return true
     if (f.units[r.type]!.movement === 'air') return r.combat?.parked && f.tag(r.type, 'transport')
     if (d.mcv || d.miner || d.worker) return false
     if (f.products[r.type]!.group === 'infantry')
       return (
+        (mining?.has(key(r)) && !r.combat?.deployed) ||
         f.tag(r.type, 'basic') ||
         f.tag(r.type, 'sentry') ||
         f.tag(r.type, 'engineer') ||
@@ -782,6 +898,7 @@ export function clearLane(f: Front, wave: ReadonlySet<number>, sites: Row[]) {
     busy.add(key(dest))
     squads.delete(key(dest))
     f.move(r, dest)
+    f.standbyMiners?.delete(r.id)
     // A moving truck retains its old path even after the road clears.
     // The normal idle-miner order will pick a new route on the next step.
     if (departure && !f.assigned.has(departure.truck.id) && departure.lane.has(key(r)))
